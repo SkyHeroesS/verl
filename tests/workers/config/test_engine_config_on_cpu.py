@@ -31,6 +31,17 @@ def test_qat_weight_cache_is_opt_in_and_requires_enabled_nvfp4():
     assert config.cache_weight_quantization
 
 
+@pytest.mark.parametrize("kwargs", [{}, {"enable": True, "mode": "fp8"}, {"enable": True, "mode": "mxfp4"}])
+def test_batched_expert_qdq_is_opt_in_and_requires_enabled_nvfp4(kwargs):
+    assert not QATEngineConfig().batched_expert_qdq
+    with pytest.raises(ValueError, match="batched_expert_qdq requires"):
+        QATEngineConfig(batched_expert_qdq=True, **kwargs)
+    config = QATEngineConfig(enable=True, mode="nvfp4", batched_expert_qdq=True)
+    assert config.batched_expert_qdq
+    # Independent of the weight cache: the input QDQ batching also helps without it.
+    assert not config.cache_weight_quantization
+
+
 class TestMcoreEngineConfig:
     def test_default_values(self):
         config = McoreEngineConfig()

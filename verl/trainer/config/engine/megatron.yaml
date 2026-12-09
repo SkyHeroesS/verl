@@ -156,3 +156,8 @@ qat:
   # Reuse detached NVFP4 weight QDQ within one microbatch schedule (NVFP4 QAT only).
   # Stores an extra copy of local quantized weights in BF16/FP16; disabled by default.
   cache_weight_quantization: false
+  # NVFP4 QAT on Megatron SequentialMLP experts: quantize activations with one call per layer and
+  # linear (and fill the weight cache with one batched call per layer) instead of one per expert.
+  # Bitwise identical results; helps most with few tokens per expert. Requires gated-SiLU experts
+  # without bias (bias_activation_fusion on or off); other configurations fail at startup.
+  batched_expert_qdq: false

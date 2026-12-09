@@ -76,6 +76,62 @@ Compare learner wall time and peak allocated memory with this option on and
 off at the same microbatch count. Fewer QDQ calls do not by themselves establish
 an end-to-end RL speedup; rollout, communication, and optimizer costs remain.
 
+## Optional batched expert QDQ
+
+Megatron NVFP4 QAT runs routed experts through `SequentialMLP`, which calls each expert's two
+linears separately. Every call quantizes its input (and, on a weight-cache fill, its weight) with
+compressed-tensors: about 80 small kernels and six host synchronizations per call. With a few
+hundred tokens per expert the learner step is bound by these calls, not by arithmetic.
+
+```yaml
+actor_rollout_ref:
+  actor:
+    megatron:
+      qat:
+        enable: true
+        mode: nvfp4
+        batched_expert_qdq: true
+```
+
+With the flag on, each `SequentialMLP` quantizes the whole expert-sorted activation tensor with one
+call per linear (fc1 input, then fc2 input). While a weight-cache scope is active
+(`cache_weight_quantization`), it also fills that layer's cache with one batched call per linear.
+Each expert keeps its own tensor-level global scale and the same running-minimum activation scale
+(`_verl_input_global_scale`, which export reads); an expert without tokens keeps its scale; the
+straight-through gradient is unchanged. The operations are those of the per-expert path with the
+global scale broadcast per row, so results are bitwise identical. In deterministic mode the losses,
+the gradient buffer after the first update and the parameters after two updates matched the
+per-expert path exactly with 16 and 128 experts per rank and with full activation recomputation.
+
+Scope: NVFP4 only, `SequentialMLP` experts whose MLP uses a gated SiLU without bias and without
+`moe_apply_probs_on_input`, with `bias_activation_fusion` on or off (the fused case calls the same
+`weighted_bias_swiglu_impl` kernel `MLP.forward` selects, so results stay identical). Any other
+configuration raises at startup. The patch replaces `SequentialMLP.forward` on each module instance, bypasses the
+experts' input quantizers only for the duration of that forward, and changes no parameter, buffer
+or state-dict entry. `batched_expert_qdq` is independent of `cache_weight_quantization`: without the
+cache only the activation QDQ is batched.
+
+Learner step on one MI308X (2 Qwen3-30B-A3B-shaped MoE layers, 4 microbatches, weight cache on,
+`OMP_NUM_THREADS=4`; milliseconds, median of three repeats):
+
+| local experts | tokens / microbatch | recompute | no QAT | per-expert QDQ | batched | speedup |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: |
+| 16 | 4096 | none | 258 | 616 | 378 | 1.6x |
+| 128 | 4096 | none | 684 | 3433 | 1079 | 3.2x |
+| 16 | 16384 | none | 880 | 1312 | 1198 | 1.1x |
+| 128 | 16384 | none | 1129 | 3688 | 1628 | 2.3x |
+| 16 | 4096 | full | 334 | 977 | 536 | 1.8x |
+| 128 | 16384 | full | 1513 | 6292 | 2401 | 2.6x |
+
+The gain is largest when each expert sees few tokens (256 to 2048 here) and nearly vanishes at
+thousands of tokens per expert (16 experts, 16384 tokens: 8192 per expert), where the unfused QDQ is
+memory-bandwidth bound rather than call-bound. These are learner-step times of a synthetic layer
+stack, not an end-to-end RL speedup.
+
+When timing this, keep `OMP_NUM_THREADS` small. With PyTorch's default thread count on a shared
+many-core node the CPU-bound per-expert baseline ran 1.5 to 2.8 times slower and inflated these
+speedups to 1.5x to 4.5x.
+
 ## Validation
 
 Use CUDA Graph mode; eager-mode results are not representative:

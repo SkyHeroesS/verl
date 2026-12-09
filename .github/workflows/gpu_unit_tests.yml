@@ -141,7 +141,7 @@ jobs:
       # which are provided by this job's backend extras rather than the CPU extra.
       - name: Test ModelOpt NVFP4 QAT weight caching
         run: |
-          $UV_RUN pytest -s -x tests/utils/test_modelopt_nvfp4_weight_cache_on_cpu.py tests/workers/test_megatron_qat_weight_cache_on_cpu.py
+          $UV_RUN pytest -s -x tests/utils/test_modelopt_nvfp4_weight_cache_on_cpu.py tests/workers/test_megatron_qat_weight_cache_on_cpu.py tests/utils/test_modelopt_nvfp4_batched_experts_on_cpu.py
       - name: Testing LinearCrossEntropyTP Correctness, Computation Time and Memory Consumption
         run: |
           LOW_MEMORY=True $UV_RUN torchrun --standalone --nnodes=1 --nproc-per-node=8 tests/utils/test_special_linear_cross_entropy_tp.py
