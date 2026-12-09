@@ -16,6 +16,7 @@
 """ModelOpt fake quantization and Megatron QAT workflow helpers."""
 
 import copy
+from contextlib import contextmanager
 
 import modelopt.torch.quantization as mtq
 import torch
@@ -26,6 +27,8 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     is_registered_quant_backend,
     register_quant_backend,
 )
+
+from verl.utils.device import get_torch_device
 
 _FP8_BLOCK_BACKEND = "verl_fp8_block"
 _MXFP4_BACKEND = "verl_mxfp4"
@@ -146,7 +149,8 @@ def _nvfp4_global_scale(inputs: torch.Tensor) -> torch.Tensor:
     return generate_gparam(-amax, amax).to(device=inputs.device)
 
 
-def _nvfp4_weight_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
+def _nvfp4_weight_qdq(inputs: torch.Tensor) -> torch.Tensor:
+    """Fake-quantize NVFP4 weights with a separate global scale per expert."""
     if inputs.ndim > 2:
         # TEGroupedLinear stores one expert matrix per leading entry. The
         # compressed-tensors checkpoint likewise assigns one global scale per
@@ -156,6 +160,116 @@ def _nvfp4_weight_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
             dim=0,
         )
     return _Nvfp4FakeQuant.apply(inputs, _nvfp4_global_scale(inputs))
+
+
+class _CachedWeightSTE(torch.autograd.Function):
+    """Attach a fresh identity gradient to an immutable, detached QDQ result."""
+
+    @staticmethod
+    def forward(ctx, weight: torch.Tensor, quantized: torch.Tensor) -> torch.Tensor:
+        return quantized
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
+class _NVFP4WeightCache:
+    """Reuse deterministic weight QDQ within one fixed-weight schedule."""
+
+    def __init__(self):
+        self.entries = {}
+        self.lookups = 0
+        self.hits = 0
+        self.fills = 0
+        self.bypasses = 0
+        self.clears = 0
+
+    def clear(self) -> None:
+        self.entries.clear()
+        self.clears += 1
+
+    @staticmethod
+    def key_of(weight: torch.Tensor) -> tuple:
+        # TEGroupedLinear shares one quantizer among distinct expert weights.
+        # Include view geometry as well as the address, since experts can be
+        # views into a shared parameter buffer. Retaining a detached source
+        # prevents its storage address from being recycled while cached.
+        return (weight.data_ptr(), weight.shape, weight.stride(), weight.dtype, weight.device)
+
+    def needs_fill(self, key: tuple, weight: torch.Tensor) -> bool:
+        entry = self.entries.get(key)
+        return entry is None or entry[1] != weight._version
+
+    def snapshot(self) -> dict[str, int]:
+        """Return monotonic counters plus currently retained QDQ bytes."""
+        return {
+            "lookups": self.lookups,
+            "hits": self.hits,
+            "fills": self.fills,
+            "bypasses": self.bypasses,
+            "clears": self.clears,
+            "entries": len(self.entries),
+            "bytes": sum(entry[2].numel() * entry[2].element_size() for entry in self.entries.values()),
+        }
+
+    def quantize(self, weight: torch.Tensor) -> torch.Tensor:
+        self.lookups += 1
+        # Captured/replayed graphs must contain QDQ themselves: Python cache
+        # invalidation is not replayed by a graph. Inference tensors have no
+        # version counter and may not be saved for a later autograd backward.
+        if torch.compiler.is_compiling() or torch.is_inference_mode_enabled() or weight.is_inference():
+            self.bypasses += 1
+            return _nvfp4_weight_qdq(weight)
+        if weight.is_cuda and get_torch_device().is_current_stream_capturing():
+            self.bypasses += 1
+            return _nvfp4_weight_qdq(weight)
+
+        key = self.key_of(weight)
+        if self.needs_fill(key, weight):
+            with torch.no_grad():
+                quantized = _nvfp4_weight_qdq(weight).detach()
+            self.entries[key] = (weight.detach(), weight._version, quantized)
+            self.fills += 1
+        else:
+            quantized = self.entries[key][2]
+            self.hits += 1
+        return _CachedWeightSTE.apply(weight, quantized)
+
+
+@contextmanager
+def cache_nvfp4_weights(model: nn.Module | list[nn.Module]):
+    """Cache NVFP4 weight QDQ until the fixed-weight microbatch schedule exits.
+
+    Parameters must not be updated, loaded, or offloaded inside this scope.
+    Each cache stores detached QDQ values in the input weight dtype, not packed
+    FP4. Activation quantizers and their observers are unaffected. Nested scopes
+    share the outer cache; the owning scope releases it even on exceptions.
+    """
+    chunks = model if isinstance(model, list) else [model]
+    owners = []
+    try:
+        for chunk in chunks:
+            for module in chunk.modules():
+                if getattr(module, "backend", None) != _NVFP4_WEIGHT_BACKEND:
+                    continue
+                previous = module._quantizer_cache
+                if not isinstance(previous, _NVFP4WeightCache):
+                    cache = _NVFP4WeightCache()
+                    module._quantizer_cache = cache
+                    owners.append((module, previous, cache))
+        yield [cache for _, _, cache in owners]
+    finally:
+        for module, previous, cache in owners:
+            cache.clear()
+            module._quantizer_cache = previous
+
+
+def _nvfp4_weight_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
+    cache = getattr(quantizer, "_quantizer_cache", None)
+    if isinstance(cache, _NVFP4WeightCache):
+        return cache.quantize(inputs)
+    return _nvfp4_weight_qdq(inputs)
 
 
 def _nvfp4_input_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:

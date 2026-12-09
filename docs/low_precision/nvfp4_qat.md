@@ -1,6 +1,6 @@
 # NVFP4 QAT
 
-Last updated: 10/19/2026
+Last updated: 10/21/2026
 verl supports NVFP4 as **W4A4 routed experts** on Blackwell:
 
 - trainer: Megatron + ModelOpt QAT
@@ -34,6 +34,47 @@ neutral tensor divisor `1.0`; subsequent syncs use the running QAT value.
 ModelOpt fake quantization and compressed-tensors export share the same QDQ
 implementation. The exporter also aligns gate/up global scales, as required by
 vLLM's fused MoE loader.
+
+## Optional weight QDQ cache
+
+For Megatron NVFP4 QAT, enable:
+
+```yaml
+actor_rollout_ref:
+  actor:
+    megatron:
+      qat:
+        enable: true
+        mode: nvfp4
+        cache_weight_quantization: true
+```
+
+Weights do not change while a mini-batch's microbatches accumulate gradients.
+This option quantizes each local expert weight once during that schedule and
+reuses its detached quantize-dequantize (QDQ) values for subsequent forwards,
+including activation recomputation. Each use attaches a fresh straight-through
+gradient to the current weight. Activation quantization and the running
+activation-scale observer still execute on every forward.
+
+The cache is shared by the schedule's virtual pipeline chunks and released on
+normal or exceptional exit before an optimizer update. An expert's storage address, view geometry, dtype, device and
+tensor version distinguish its entry from other experts using the same ModelOpt
+quantizer. Tensor version checks do not replace this lifetime boundary:
+distributed optimizers may update weights through `.data`.
+
+The default is `false`. Cached values use the original weight dtype, usually
+BF16, so allow approximately two extra bytes per cached local weight element.
+They are not packed four-bit weights. Cache lookup does not change the QDQ
+rules, GEMM precision, optimizer, or rollout format. Compiled and CUDA-graph
+capture paths bypass the Python cache and retain QDQ in the graph.
+
+Learner metrics prefixed with `qat_cache/` report lookups, hits, fills,
+bypasses, clears, retained entries and bytes for each schedule. Intended eager
+experiments should observe zero bypasses and one fill per cached weight.
+
+Compare learner wall time and peak allocated memory with this option on and
+off at the same microbatch count. Fewer QDQ calls do not by themselves establish
+an end-to-end RL speedup; rollout, communication, and optimizer costs remain.
 
 ## Validation
 

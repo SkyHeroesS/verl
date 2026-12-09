@@ -15,6 +15,7 @@
 import inspect
 import logging
 import os
+from contextlib import nullcontext
 from functools import partial
 from typing import Any, Callable, ContextManager, Iterator
 
@@ -74,6 +75,7 @@ from verl.utils.megatron_utils import (
     register_megatron_training_hooks,
     unwrap_model,
 )
+from verl.utils.metric.utils import Metric
 from verl.utils.model import extract_multi_modal_inputs, load_mcore_dist_weights
 from verl.utils.seqlen_balancing import restore_dynamic_batch
 from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizerConfig
@@ -635,6 +637,23 @@ class MegatronEngine(BaseEngine):
             # if use distributed optimizer, zero grad buffer will be handled by optimizer
             chunk.zero_grad_buffer()
 
+    @staticmethod
+    def _snapshot_qat_weight_caches(caches) -> dict[str, int]:
+        total = {
+            "lookups": 0,
+            "hits": 0,
+            "fills": 0,
+            "bypasses": 0,
+            "clears": 0,
+            "entries": 0,
+            "bytes": 0,
+        }
+        for cache in caches or ():
+            snapshot = cache.snapshot()
+            for key, value in snapshot.items():
+                total[key] += value
+        return total
+
     def optimizer_step(self):
         """
         Perform an optimization step to update model parameters based on accumulated gradients.
@@ -911,15 +930,47 @@ class MegatronEngine(BaseEngine):
 
         # TODO: we may use the new schedule instead
         # for flash-attn: (seq_len, batch_size, hidden_size) = (mbs*seq_len, 1, hidden_size)
-        losses_reduced = forward_backward_func(
-            forward_step_func=forward_step,
-            data_iterator=batch_generator,
-            model=self.module,
-            num_microbatches=n_micro_batch,
-            seq_length=1,  # the communication shape is obtained via p2p comm
-            micro_batch_size=1,  # the communication shape is obtained via p2p comm
-            forward_only=forward_only,
-        )
+        weight_cache_ctx = nullcontext([])
+        if self._qat_enabled and getattr(self._qat_config, "cache_weight_quantization", False):
+            from verl.utils.qat.modelopt import cache_nvfp4_weights
+
+            weight_cache_ctx = cache_nvfp4_weights(self.module)
+        # The schedule includes all microbatches and activation recomputations.
+        # Drop cached values before optimizer updates, weight export, or offload,
+        # including when forward/backward raises.
+        with weight_cache_ctx as weight_caches:
+            cache_before = self._snapshot_qat_weight_caches(weight_caches)
+            losses_reduced = forward_backward_func(
+                forward_step_func=forward_step,
+                data_iterator=batch_generator,
+                model=self.module,
+                num_microbatches=n_micro_batch,
+                seq_length=1,  # the communication shape is obtained via p2p comm
+                micro_batch_size=1,  # the communication shape is obtained via p2p comm
+                forward_only=forward_only,
+            )
+            cache_after = self._snapshot_qat_weight_caches(weight_caches)
+            cache_lookups = cache_after["lookups"] - cache_before["lookups"]
+            # Metric objects, not bare numbers: train_mini_batch aggregates the per-DP-rank lists of these.
+            cache_metrics = {
+                **Metric.from_dict(
+                    {
+                        "qat_cache/entries": cache_after["entries"],
+                        "qat_cache/bytes": cache_after["bytes"],
+                    },
+                    aggregation="max",
+                ),
+                **Metric.from_dict(
+                    {
+                        "qat_cache/lookups": cache_lookups,
+                        "qat_cache/hits": cache_after["hits"] - cache_before["hits"],
+                        "qat_cache/fills": cache_after["fills"] - cache_before["fills"],
+                        "qat_cache/bypasses": cache_after["bypasses"] - cache_before["bypasses"],
+                        "qat_cache/clears": cache_after["clears"] - cache_before["clears"],
+                    },
+                    aggregation="sum",
+                ),
+            }
 
         if self.model_config.mtp.enable and mpu.is_pipeline_last_stage(ignore_virtual=True):
             # All CP ranks must participate in the all_reduce inside get_megatron_mtp_loss,
@@ -969,6 +1020,8 @@ class MegatronEngine(BaseEngine):
         if enable_routing_replay:
             RouterReplay.clear_global_indices()
             RouterReplay.clear_global_router_replay_action()
+        if output and cache_lookups and self.is_mp_src_rank_with_outputs():
+            output["metrics"].update(cache_metrics)
         return output
 
     def _mbridge_export_tasks(self):
