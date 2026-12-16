@@ -317,6 +317,13 @@ def enable_batched_expert_qdq(model, *, batch_weights: bool = True) -> int:
     chunks = model if isinstance(model, list) else [model]
     patched = 0
     for chunk in chunks:
+        # Megatron DDP waits for each parameter bucket in the owning Linear's
+        # forward pre-hook. Reading all experts here would precede those waits;
+        # a later all-gather into the flat buffer need not bump weight._version.
+        # Consult the instantiated wrappers, not just user-supplied overrides.
+        overlap = any(
+            getattr(getattr(wrapper, "ddp_config", None), "overlap_param_gather", False) for wrapper in chunk.modules()
+        )
         for module in chunk.modules():
             if not isinstance(module, SequentialMLP) or not all(_is_nvfp4_expert(e) for e in module.local_experts):
                 continue
@@ -325,7 +332,7 @@ def enable_batched_expert_qdq(model, *, batch_weights: bool = True) -> int:
                 raise NotImplementedError(
                     "batched_expert_qdq is not supported for this SequentialMLP: " + ", ".join(reasons)
                 )
-            module._verl_batch_expert_weights = batch_weights
+            module._verl_batch_expert_weights = batch_weights and not overlap
             module.forward = types.MethodType(_batched_sequential_forward, module)
             patched += 1
     return patched

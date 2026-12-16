@@ -96,6 +96,8 @@ actor_rollout_ref:
 With the flag on, each `SequentialMLP` quantizes the whole expert-sorted activation tensor with one
 call per linear (fc1 input, then fc2 input). While a weight-cache scope is active
 (`cache_weight_quantization`), it also fills that layer's cache with one batched call per linear.
+With Megatron DDP `overlap_param_gather`, only activation QDQ is batched: each linear fills
+its own weight cache after its parameter all-gather pre-hook has run.
 Each expert keeps its own tensor-level global scale and the same running-minimum activation scale
 (`_verl_input_global_scale`, which export reads); an expert without tokens keeps its scale; the
 straight-through gradient is unchanged. The operations are those of the per-expert path with the

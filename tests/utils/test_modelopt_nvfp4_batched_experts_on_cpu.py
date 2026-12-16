@@ -352,6 +352,43 @@ def test_batched_forward_matches_the_per_expert_forward_and_backward(cache, fuse
     assert flags(candidate) == flags_before
 
 
+def test_overlap_gather_defers_weight_reads_to_linear_hooks(monkeypatch):
+    import megatron.core.transformer.moe.experts as experts_module
+
+    monkeypatch.setattr(experts_module, "SequentialMLP", _FakeSequentialMLP)
+    reference = _FakeSequentialMLP(num_experts=2, seed=31, cache=True)
+    candidate = copy.deepcopy(reference)
+    ddp = torch.nn.ModuleList([candidate])
+    ddp.ddp_config = SimpleNamespace(overlap_param_gather=True)
+    ordinary = copy.deepcopy(reference)
+    assert batched.enable_batched_expert_qdq([torch.nn.ModuleList([ddp]), ordinary]) == 2
+    assert ordinary._verl_batch_expert_weights
+    assert not candidate._verl_batch_expert_weights
+
+    # Model a delayed flat-buffer write: the parameter's version does not change.
+    for ref, expert in zip(reference.local_experts, candidate.local_experts, strict=True):
+        for name in ("linear_fc1", "linear_fc2"):
+            linear = getattr(expert, name)
+            linear.weight.data.zero_()
+            source = getattr(ref, name).weight.detach()
+
+            def sync(module, args, source=source):
+                module.weight.data.copy_(source)
+
+            linear.register_forward_pre_hook(sync)
+
+    batches = _batches([[3, 5], [5, 4]], _generator(32))
+    expected = _forward_backward(reference, batches)
+    actual = _forward_backward(candidate, batches)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for ref, expert in zip(reference.local_experts, candidate.local_experts, strict=True):
+        for name in ("linear_fc1", "linear_fc2"):
+            linear = getattr(expert, name)
+            assert torch.equal(linear.weight.grad, getattr(ref, name).weight.grad)
+            cache = linear.weight_quantizer._quantizer_cache
+            assert (cache.fills, cache.hits) == (1, 1)
+
+
 def test_batched_forward_restores_quantizer_flags_when_the_forward_raises():
     module = _FakeSequentialMLP(num_experts=2, seed=13, cache=False)
     module.local_experts[1].linear_fc2.input_quantizer._disabled = True  # pre-existing state must survive
