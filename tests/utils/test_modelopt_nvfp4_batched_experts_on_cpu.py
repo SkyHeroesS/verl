@@ -16,6 +16,7 @@
 
 import copy
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -28,6 +29,8 @@ pytest.importorskip("megatron.core")
 # Hide an unusable optional FlashAttention-4 package before ModelOpt imports Megatron.
 # isort: off
 import verl.models.mcore  # noqa: F401
+from modelopt.torch.quantization.config import QuantizerAttributeConfig
+from modelopt.torch.quantization.nn import TensorQuantizer
 from verl.utils.qat import batched_experts as batched
 from verl.utils.qat import modelopt as qat
 # isort: on
@@ -208,26 +211,28 @@ def test_prefill_is_a_noop_outside_a_cache_scope():
     assert not experts[0].linear_fc2.weight_quantizer._quantizer_cache.entries
 
 
+def _quantizer(suffix):
+    config = next(
+        entry["cfg"]
+        for entry in qat.build_quantize_config("nvfp4")["quant_cfg"]
+        if entry["quantizer_name"].endswith(suffix) and entry.get("enable", True)
+    )
+    return TensorQuantizer(QuantizerAttributeConfig(**config))
+
+
 class _FakeQuantLinear(torch.nn.Module):
     """Stands in for a ModelOpt-quantized Megatron linear: (output, bias) with input and weight QDQ."""
 
     def __init__(self, in_features, out_features, generator, cache):
         super().__init__()
         self.weight = torch.nn.Parameter(torch.randn(out_features, in_features, generator=generator).to(torch.bfloat16))
-        self.input_quantizer = SimpleNamespace(_disabled=False, is_enabled=True, backend=qat._NVFP4_INPUT_BACKEND)
-        self.weight_quantizer = SimpleNamespace(
-            _quantizer_cache=qat._NVFP4WeightCache() if cache else None,
-            is_enabled=True,
-            backend=qat._NVFP4_WEIGHT_BACKEND,
-        )
+        self.input_quantizer = _quantizer("input_quantizer")
+        self.weight_quantizer = _quantizer("weight_quantizer")
+        if cache:
+            self.weight_quantizer._quantizer_cache = qat._NVFP4WeightCache()
 
     def forward(self, hidden):
-        # ModelOpt's TensorQuantizer.forward returns an empty input untouched.
-        if not self.input_quantizer._disabled and hidden.numel() > 0:
-            hidden = qat._nvfp4_input_backend(hidden, self.input_quantizer)
-        cache = self.weight_quantizer._quantizer_cache
-        weight = cache.quantize(self.weight) if cache is not None else qat._nvfp4_weight_qdq(self.weight)
-        return F.linear(hidden, weight), None
+        return F.linear(self.input_quantizer(hidden), self.weight_quantizer(self.weight)), None
 
 
 class _FakeExpert(torch.nn.Module):
@@ -389,6 +394,59 @@ def test_overlap_gather_defers_weight_reads_to_linear_hooks(monkeypatch):
             assert (cache.fills, cache.hits) == (1, 1)
 
 
+@pytest.mark.parametrize("kind", ["input_quantizer", "weight_quantizer"])
+@pytest.mark.parametrize("action", ["disable", "disable_quant"])
+def test_runtime_quantizer_change_falls_back_then_resumes(monkeypatch, kind, action):
+    import megatron.core.transformer.moe.experts as experts_module
+
+    monkeypatch.setattr(experts_module, "SequentialMLP", _FakeSequentialMLP)
+    reference = _FakeSequentialMLP(num_experts=2, seed=33, cache=True)
+    candidate = copy.deepcopy(reference)
+    assert batched.enable_batched_expert_qdq(candidate) == 1
+    batches = _batches([[3, 5], [4, 2]], _generator(34))
+    with patch.object(batched, "batched_experts_forward", wraps=batched.batched_experts_forward) as fast:
+        for model in (reference, candidate):
+            getattr(getattr(model.local_experts[1].linear_fc2, kind), action)()
+        expected = _forward_backward(reference, batches[:1])
+        actual = _forward_backward(candidate, batches[:1])
+        fast.assert_not_called()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for model in (reference, candidate):
+            q = getattr(model.local_experts[1].linear_fc2, kind)
+            if kind == "input_quantizer":
+                assert not hasattr(q, "_verl_input_global_scale")
+            else:
+                assert not q._quantizer_cache.entries
+            q.enable()
+            q.enable_quant()
+        expected = _forward_backward(reference, batches[1:])
+        actual = _forward_backward(candidate, batches[1:])
+        fast.assert_called_once()
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for ref, param in zip(reference.parameters(), candidate.parameters(), strict=True):
+            assert torch.equal(ref.grad, param.grad)
+
+
+@pytest.mark.parametrize("flag", ["_if_calib", "_rotate", "_pre_quant_scale", "_fake_quant"])
+def test_runtime_transforms_preserve_original_forward(monkeypatch, flag):
+    import megatron.core.transformer.moe.experts as experts_module
+
+    monkeypatch.setattr(experts_module, "SequentialMLP", _FakeSequentialMLP)
+    module = _FakeSequentialMLP(num_experts=2, seed=35, cache=True)
+
+    def original(*args):
+        return "original", None
+
+    module.forward = original
+    assert batched.enable_batched_expert_qdq(module) == 1
+    assert batched.enable_batched_expert_qdq(module) == 1
+    q = module.local_experts[1].linear_fc1.input_quantizer
+    setattr(q, flag, torch.ones(HIDDEN) if flag == "_pre_quant_scale" else flag != "_fake_quant")
+    assert module(None, None, None) == ("original", None)
+    assert batched.disable_batched_expert_qdq(module) == 1
+    assert module.forward is original
+
+
 def test_batched_forward_restores_quantizer_flags_when_the_forward_raises():
     module = _FakeSequentialMLP(num_experts=2, seed=13, cache=False)
     module.local_experts[1].linear_fc2.input_quantizer._disabled = True  # pre-existing state must survive
@@ -465,5 +523,5 @@ def test_enable_refuses_unsupported_nvfp4_experts_and_skips_other_modules(monkey
         batched.enable_batched_expert_qdq(torch.nn.ModuleList([unsupported]))
 
     unquantized = _FakeSequentialMLP(num_experts=2, seed=19, cache=False)
-    unquantized.local_experts[0].linear_fc1.input_quantizer.backend = "some_other_backend"
+    unquantized.local_experts[0].linear_fc1.input_quantizer.disable()
     assert batched.enable_batched_expert_qdq(torch.nn.ModuleList([unquantized])) == 0

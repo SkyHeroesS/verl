@@ -256,6 +256,13 @@ def batched_experts_forward(module, permuted_local_hidden_states, tokens_per_exp
 
 
 def _batched_sequential_forward(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs):
+    # ModelOpt may change individual quantizers after installation. Decide for the
+    # entire layer before disabling any quantizers, observing scales or prefilling.
+    if not all(_is_nvfp4_expert(expert) for expert in self.local_experts):
+        original = self._verl_original_forward
+        if original is None:
+            original = type(self).forward.__get__(self)
+        return original(permuted_local_hidden_states, tokens_per_expert, permuted_probs)
     return batched_experts_forward(
         self,
         permuted_local_hidden_states,
@@ -286,19 +293,27 @@ def _unsupported_reasons(module) -> list[str]:
     return reasons
 
 
+def _can_batch(quantizer, backend: str) -> bool:
+    """Only bypass ModelOpt's plain fake-quant path, never calibration or transforms."""
+    return (
+        getattr(quantizer, "backend", None) == backend
+        and quantizer.is_enabled
+        and getattr(quantizer, "_if_quant", False)
+        and not getattr(quantizer, "_if_calib", True)
+        and quantizer.fake_quant
+        and not quantizer.is_static_block_quant
+        and quantizer.pre_quant_scale is None
+        and not quantizer.rotate_is_enabled
+    )
+
+
 def _is_nvfp4_expert(expert) -> bool:
-    """Both expert linears carry enabled verl NVFP4 input and weight quantizers."""
+    """Both expert linears must currently be running ordinary NVFP4 QDQ."""
     for name in ("linear_fc1", "linear_fc2"):
         linear = getattr(expert, name, None)
-        input_quantizer = getattr(linear, "input_quantizer", None)
-        weight_quantizer = getattr(linear, "weight_quantizer", None)
-        if input_quantizer is None or weight_quantizer is None:
+        if not _can_batch(getattr(linear, "input_quantizer", None), qat._NVFP4_INPUT_BACKEND):
             return False
-        if not (input_quantizer.is_enabled and weight_quantizer.is_enabled):
-            return False
-        if getattr(input_quantizer, "backend", None) != qat._NVFP4_INPUT_BACKEND:
-            return False
-        if getattr(weight_quantizer, "backend", None) != qat._NVFP4_WEIGHT_BACKEND:
+        if not _can_batch(getattr(linear, "weight_quantizer", None), qat._NVFP4_WEIGHT_BACKEND):
             return False
     return True
 
@@ -332,6 +347,8 @@ def enable_batched_expert_qdq(model, *, batch_weights: bool = True) -> int:
                 raise NotImplementedError(
                     "batched_expert_qdq is not supported for this SequentialMLP: " + ", ".join(reasons)
                 )
+            if "_verl_original_forward" not in module.__dict__:
+                module._verl_original_forward = module.__dict__.get("forward")
             module._verl_batch_expert_weights = batch_weights and not overlap
             module.forward = types.MethodType(_batched_sequential_forward, module)
             patched += 1
@@ -345,7 +362,11 @@ def disable_batched_expert_qdq(model) -> int:
     for chunk in chunks:
         for module in chunk.modules():
             if "_verl_batch_expert_weights" in module.__dict__:  # only modules this file patched
-                module.__dict__.pop("forward", None)
+                original = module.__dict__.pop("_verl_original_forward")
+                if original is None:
+                    module.__dict__.pop("forward", None)
+                else:
+                    module.forward = original
                 del module.__dict__["_verl_batch_expert_weights"]
                 restored += 1
     return restored

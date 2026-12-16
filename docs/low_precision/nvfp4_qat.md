@@ -98,6 +98,9 @@ call per linear (fc1 input, then fc2 input). While a weight-cache scope is activ
 (`cache_weight_quantization`), it also fills that layer's cache with one batched call per linear.
 With Megatron DDP `overlap_param_gather`, only activation QDQ is batched: each linear fills
 its own weight cache after its parameter all-gather pre-hook has run.
+The fast path requires ordinary fake quantization on all local experts. If a quantizer is
+disabled, collecting calibration data, or applying a pre-scale or rotation, the whole layer
+uses its original forward. Batching resumes automatically when the quantizers are restored.
 Each expert keeps its own tensor-level global scale and the same running-minimum activation scale
 (`_verl_input_global_scale`, which export reads); an expert without tokens keeps its scale; the
 straight-through gradient is unchanged. The operations are those of the per-expert path with the
