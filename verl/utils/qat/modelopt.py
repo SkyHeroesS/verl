@@ -167,7 +167,8 @@ class _CachedWeightSTE(torch.autograd.Function):
 class _NVFP4WeightCache:
     """Reuse deterministic weight QDQ within one fixed-weight schedule."""
 
-    def __init__(self):
+    def __init__(self, parameter_storages=None):
+        self._parameter_storages = parameter_storages
         self.entries = {}
         # Keys whose entry was computed ahead of its lookup (see ``prefill``).
         self.prefilled = set()
@@ -179,6 +180,10 @@ class _NVFP4WeightCache:
     def clear(self) -> None:
         self.entries.clear()
         self.prefilled.clear()
+
+    def owns_storage(self, weight: torch.Tensor) -> bool:
+        """Only retain model parameters and views, not ModelOpt's temporary contiguous copies."""
+        return self._parameter_storages is None or weight.untyped_storage() in self._parameter_storages
 
     @staticmethod
     def key_of(weight: torch.Tensor) -> tuple:
@@ -224,6 +229,9 @@ class _NVFP4WeightCache:
 
         key = self.key_of(weight)
         if self.needs_fill(key, weight):
+            if not self.owns_storage(weight):
+                self.bypasses += 1
+                return _nvfp4_weight_qdq(weight)
             with torch.no_grad():
                 quantized = _nvfp4_weight_qdq(weight).detach()
             self.entries[key] = (weight.detach(), weight._version, quantized)
@@ -249,6 +257,9 @@ def cache_nvfp4_weights(model: nn.Module | list[nn.Module]):
     share the outer cache; the owning scope releases it even on exceptions.
     """
     chunks = model if isinstance(model, list) else [model]
+    # ModelOpt may materialize a different contiguous tensor on every call.
+    # Check storage rather than parameter identity so shared expert views still hit.
+    parameter_storages = {p.untyped_storage() for chunk in chunks for p in chunk.parameters()}
     owners = []
     try:
         for chunk in chunks:
@@ -257,11 +268,12 @@ def cache_nvfp4_weights(model: nn.Module | list[nn.Module]):
                     continue
                 previous = module._quantizer_cache
                 if not isinstance(previous, _NVFP4WeightCache):
-                    cache = _NVFP4WeightCache()
+                    cache = _NVFP4WeightCache(parameter_storages)
                     module._quantizer_cache = cache
                     owners.append((module, previous, cache))
         yield [cache for _, _, cache in owners]
     finally:
+        parameter_storages.clear()
         for module, previous, cache in owners:
             cache.clear()
             module._quantizer_cache = previous
