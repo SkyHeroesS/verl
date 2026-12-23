@@ -29,6 +29,8 @@ pytest.importorskip("megatron.core")
 # Hide an unusable optional FlashAttention-4 package before ModelOpt imports Megatron.
 # isort: off
 import verl.models.mcore  # noqa: F401
+from megatron.core.transformer.mlp import MLP
+from megatron.core.transformer.moe.experts import SequentialMLP
 from modelopt.torch.quantization.config import QuantizerAttributeConfig
 from modelopt.torch.quantization.nn import TensorQuantizer
 from verl.utils.qat import batched_experts as batched
@@ -53,7 +55,7 @@ def _expert_sorted_rows(counts, width, generator):
         chunk = torch.randn(count, width, generator=generator) * scale
         chunk[0, 0] *= 40
         chunks.append(chunk)
-    return torch.cat(chunks).to(torch.bfloat16)
+    return torch.cat(chunks).to(torch.bfloat16) if chunks else torch.empty(0, width, dtype=torch.bfloat16)
 
 
 def _per_expert_input_qdq(rows, counts, quantizers):
@@ -66,8 +68,7 @@ def _per_expert_input_qdq(rows, counts, quantizers):
 
 
 def _batched_input_qdq(rows, counts, quantizers):
-    counts_t, ids = batched._segment_ids(counts, rows.device)
-    return batched.batched_nvfp4_input_qdq(rows, counts, counts_t, ids, quantizers)
+    return batched.batched_nvfp4_input_qdq(rows, counts, batched._segment_ids(counts, rows.device), quantizers)
 
 
 @pytest.mark.parametrize("width", [HIDDEN, FFN])
@@ -87,31 +88,30 @@ def test_batched_input_qdq_is_bitwise_equal_to_the_per_expert_loop(width):
 
 
 def test_batched_input_qdq_leaves_experts_without_rows_untouched():
-    generator = _generator(2)
-    counts = [12, 0, 9, 0]
-    rows = _expert_sorted_rows(counts, HIDDEN, generator)
-    reference_quantizers = [SimpleNamespace() for _ in counts]
-    batched_quantizers = [SimpleNamespace() for _ in counts]
-
-    expected = _per_expert_input_qdq(rows, counts, reference_quantizers)
-    actual = _batched_input_qdq(rows, counts, batched_quantizers)
-
-    assert torch.equal(actual, expected)
-    for index, count in enumerate(counts):
-        if count:
-            assert torch.equal(
-                reference_quantizers[index]._verl_input_global_scale, batched_quantizers[index]._verl_input_global_scale
+    reference = [SimpleNamespace() for _ in range(4)]
+    candidate = [SimpleNamespace() for _ in range(4)]
+    for counts in ([12, 0, 9, 0], [0, 0, 0, 0], [3, 5, 0, 4]):
+        rows = _expert_sorted_rows(counts, HIDDEN, _generator(2))
+        assert torch.equal(_batched_input_qdq(rows, counts, candidate), _per_expert_input_qdq(rows, counts, reference))
+        for actual, expected in zip(candidate, reference, strict=True):
+            torch.testing.assert_close(
+                getattr(actual, "_verl_input_global_scale", None),
+                getattr(expected, "_verl_input_global_scale", None),
+                rtol=0,
+                atol=0,
             )
-        else:
-            assert not hasattr(batched_quantizers[index], "_verl_input_global_scale")
 
-    # An expert that sees rows later starts its running scale then, as in the per-expert path.
-    counts = [3, 5, 0, 4]
-    rows = _expert_sorted_rows(counts, HIDDEN, generator)
-    expected = _per_expert_input_qdq(rows, counts, reference_quantizers)
-    actual = _batched_input_qdq(rows, counts, batched_quantizers)
-    assert torch.equal(actual, expected)
-    assert torch.equal(reference_quantizers[1]._verl_input_global_scale, batched_quantizers[1]._verl_input_global_scale)
+
+def test_batched_input_qdq_moves_only_active_observers():
+    # Simulate an offloaded observer without requiring an accelerator.
+    previous = torch.tensor([0.5])
+    active = SimpleNamespace(_verl_input_global_scale=SimpleNamespace(to=lambda device: previous.to(device)))
+    inactive = SimpleNamespace(_verl_input_global_scale=torch.empty(1, device="meta"))
+    rows = torch.ones(2, HIDDEN)
+    expected = qat._nvfp4_input_backend(rows, SimpleNamespace(_verl_input_global_scale=previous))
+    assert torch.equal(_batched_input_qdq(rows, [2, 0], [active, inactive]), expected)
+    assert torch.equal(active._verl_input_global_scale, previous)
+    assert inactive._verl_input_global_scale.is_meta
 
 
 def test_batched_input_qdq_uses_the_straight_through_gradient():
@@ -130,28 +130,13 @@ def test_batched_weight_qdq_is_bitwise_equal_to_the_per_expert_loop():
     assert torch.equal(batched.batched_nvfp4_weight_qdq(weights), expected)
 
 
-def _caching_experts(count, generator):
-    experts = []
-    for _ in range(count):
-        fc1 = SimpleNamespace(
-            weight=torch.nn.Parameter(torch.randn(2 * FFN, HIDDEN, generator=generator).to(torch.bfloat16)),
-            weight_quantizer=SimpleNamespace(_quantizer_cache=qat._NVFP4WeightCache()),
-        )
-        fc2 = SimpleNamespace(
-            weight=torch.nn.Parameter(torch.randn(HIDDEN, FFN, generator=generator).to(torch.bfloat16)),
-            weight_quantizer=SimpleNamespace(_quantizer_cache=qat._NVFP4WeightCache()),
-        )
-        experts.append(SimpleNamespace(linear_fc1=fc1, linear_fc2=fc2))
-    return experts
-
-
 def _only_entry(cache):
     (entry,) = cache.entries.values()
     return entry[2]
 
 
 def test_prefill_fills_every_cache_and_the_next_lookup_counts_as_its_fill():
-    experts = _caching_experts(3, _generator(6))
+    experts = _LocalExperts(3, seed=6, cache=True).local_experts
     batched.prefill_nvfp4_weight_caches(experts)
 
     for expert in experts:
@@ -173,7 +158,7 @@ def test_prefill_fills_every_cache_and_the_next_lookup_counts_as_its_fill():
 
 
 def test_prefill_recomputes_an_entry_whose_weight_changed():
-    experts = _caching_experts(2, _generator(7))
+    experts = _LocalExperts(2, seed=7, cache=True).local_experts
     batched.prefill_nvfp4_weight_caches(experts)
     changed, untouched = (e.linear_fc1.weight_quantizer._quantizer_cache for e in experts)
     old_changed, old_untouched = _only_entry(changed), _only_entry(untouched)
@@ -190,7 +175,7 @@ def test_prefill_recomputes_an_entry_whose_weight_changed():
 
 
 def test_a_prefilled_entry_that_goes_stale_before_its_lookup_is_counted_once():
-    experts = _caching_experts(2, _generator(9))
+    experts = _LocalExperts(2, seed=9, cache=True).local_experts
     batched.prefill_nvfp4_weight_caches(experts)
     linear = experts[0].linear_fc1
     cache = linear.weight_quantizer._quantizer_cache
@@ -204,11 +189,10 @@ def test_a_prefilled_entry_that_goes_stale_before_its_lookup_is_counted_once():
 
 
 def test_prefill_is_a_noop_outside_a_cache_scope():
-    experts = _caching_experts(2, _generator(8))
-    for expert in experts:
-        expert.linear_fc1.weight_quantizer._quantizer_cache = None
-    batched.prefill_nvfp4_weight_caches(experts)  # must neither raise nor fill anything
-    assert not experts[0].linear_fc2.weight_quantizer._quantizer_cache.entries
+    experts = _LocalExperts(2, seed=8, cache=False).local_experts
+    with patch.object(batched, "batched_nvfp4_weight_qdq") as qdq:
+        batched.prefill_nvfp4_weight_caches(experts)
+        qdq.assert_not_called()
 
 
 def _quantizer(suffix):
@@ -235,35 +219,20 @@ class _FakeQuantLinear(torch.nn.Module):
         return F.linear(self.input_quantizer(hidden), self.weight_quantizer(self.weight)), None
 
 
-class _FakeExpert(torch.nn.Module):
-    """Megatron ``MLP.forward`` (unfused gated activation) around two quantized linears."""
+class _LocalExpert(MLP):
+    """Use Megatron's forward with local linears instead of a distributed constructor."""
 
     def __init__(self, config, generator, cache):
-        super().__init__()
+        torch.nn.Module.__init__(self)
         self.config = config
+        self.activation_func = config.activation_func
         self.linear_fc1 = _FakeQuantLinear(HIDDEN, 2 * FFN, generator, cache)
         self.linear_fc2 = _FakeQuantLinear(FFN, HIDDEN, generator, cache)
 
-    def forward(self, hidden, per_token_scale):
-        intermediate, bias = self.linear_fc1(hidden)
-        if self.config.bias_activation_fusion:
-            # The branch Megatron's MLP.forward takes for gated SiLU with a per-token scale.
-            from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
 
-            intermediate = weighted_bias_swiglu_impl(
-                intermediate, bias, per_token_scale.unsqueeze(-1), self.config.activation_func_fp8_input_store
-            )
-        else:
-            x_glu, x_linear = torch.chunk(intermediate, 2, dim=-1)
-            intermediate = self.config.activation_func(x_glu) * (x_linear + self.config.glu_linear_offset)
-            dtype = intermediate.dtype
-            intermediate = (intermediate * per_token_scale.unsqueeze(-1)).to(dtype)
-        return self.linear_fc2(intermediate)
-
-
-class _FakeSequentialMLP(torch.nn.Module):
+class _LocalExperts(SequentialMLP):
     def __init__(self, num_experts, seed, cache, fused=False):
-        super().__init__()
+        torch.nn.Module.__init__(self)
         generator = _generator(seed)
         self.config = SimpleNamespace(
             activation_func=F.silu,
@@ -279,29 +248,19 @@ class _FakeSequentialMLP(torch.nn.Module):
             fp4=None,
         )
         self.num_local_experts = num_experts
-        self.local_experts = torch.nn.ModuleList(_FakeExpert(self.config, generator, cache) for _ in range(num_experts))
-
-    def forward(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs):
-        counts = tokens_per_expert.tolist()
-        outputs = [
-            expert(tokens, probs)[0]
-            for expert, tokens, probs in zip(
-                self.local_experts,
-                torch.split(permuted_local_hidden_states, counts),
-                torch.split(permuted_probs, counts),
-                strict=True,
-            )
-        ]
-        return torch.cat(outputs), None
+        self.local_experts = torch.nn.ModuleList(
+            _LocalExpert(self.config, generator, cache) for _ in range(num_experts)
+        )
 
 
 def _forward_backward(module, batches):
     outputs = []
     for hidden, tokens_per_expert, probs in batches:
         hidden = hidden.clone().requires_grad_(True)
+        probs = probs.clone().requires_grad_(True)
         output, _ = module(hidden, tokens_per_expert, probs)
-        (output.float() ** 2).mean().backward()
-        outputs.append((output.detach().clone(), hidden.grad.clone()))
+        output.float().square().sum().backward()
+        outputs.append((output.detach(), hidden.grad, probs.grad))
     return outputs
 
 
@@ -317,51 +276,32 @@ def _batches(counts_per_step, generator):
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("cache", [False, True])
 def test_batched_forward_matches_the_per_expert_forward_and_backward(cache, fused):
-    reference = _FakeSequentialMLP(num_experts=4, seed=11, cache=cache, fused=fused)
+    reference = _LocalExperts(num_experts=4, seed=11, cache=cache, fused=fused)
     candidate = copy.deepcopy(reference)
-    batches = _batches([[9, 14, 6, 11], [3, 0, 17, 8]], _generator(12))
-
-    class _Batched(torch.nn.Module):
-        def __init__(self, inner):
-            super().__init__()
-            self.inner = inner
-
-        def forward(self, hidden, counts, probs):
-            return batched.batched_experts_forward(self.inner, hidden, counts, probs, batch_weights=cache)
-
-    def flags(module):
-        return [lin.input_quantizer._disabled for e in module.local_experts for lin in (e.linear_fc1, e.linear_fc2)]
-
-    flags_before = flags(candidate)
+    assert batched.enable_batched_expert_qdq(candidate) == 1
+    batches = _batches([[9, 14, 6, 11], [3, 0, 17, 8], [0, 0, 0, 0]], _generator(12))
     expected = _forward_backward(reference, batches)
-    actual = _forward_backward(_Batched(candidate), batches)
-
-    for (expected_out, expected_grad), (actual_out, actual_grad) in zip(expected, actual, strict=True):
-        assert torch.equal(actual_out, expected_out)
-        assert torch.equal(actual_grad, expected_grad)
+    with patch.object(batched, "batched_nvfp4_weight_qdq", wraps=batched.batched_nvfp4_weight_qdq) as prefill:
+        actual = _forward_backward(candidate, batches)
+        assert prefill.call_count == (2 if cache else 0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     for ref_expert, cand_expert in zip(reference.local_experts, candidate.local_experts, strict=True):
         for name in ("linear_fc1", "linear_fc2"):
             ref_linear, cand_linear = getattr(ref_expert, name), getattr(cand_expert, name)
+            assert cand_linear.input_quantizer.is_enabled
             assert torch.equal(ref_linear.weight.grad, cand_linear.weight.grad)
             # The observed activation scale is what QAT export reads; it must match per expert.
             ref_scale = ref_linear.input_quantizer._verl_input_global_scale
             cand_scale = cand_linear.input_quantizer._verl_input_global_scale
             assert torch.equal(ref_scale, cand_scale)
             if cache:
-                # Cache telemetry must not depend on the path: two micro-batches over unchanged weights are
-                # one fill and one hit per linear, batched or not.
                 ref_stats = ref_linear.weight_quantizer._quantizer_cache.snapshot()
                 assert cand_linear.weight_quantizer._quantizer_cache.snapshot() == ref_stats
-                assert (ref_stats["lookups"], ref_stats["fills"], ref_stats["hits"]) == (2, 1, 1)
-    # The per-expert input quantizers are bypassed only inside the forward.
-    assert flags(candidate) == flags_before
+                assert (ref_stats["lookups"], ref_stats["fills"], ref_stats["hits"]) == (3, 1, 2)
 
 
-def test_overlap_gather_defers_weight_reads_to_linear_hooks(monkeypatch):
-    import megatron.core.transformer.moe.experts as experts_module
-
-    monkeypatch.setattr(experts_module, "SequentialMLP", _FakeSequentialMLP)
-    reference = _FakeSequentialMLP(num_experts=2, seed=31, cache=True)
+def test_overlap_gather_defers_weight_reads_to_linear_hooks():
+    reference = _LocalExperts(num_experts=2, seed=31, cache=True)
     candidate = copy.deepcopy(reference)
     ddp = torch.nn.ModuleList([candidate])
     ddp.ddp_config = SimpleNamespace(overlap_param_gather=True)
@@ -396,11 +336,8 @@ def test_overlap_gather_defers_weight_reads_to_linear_hooks(monkeypatch):
 
 @pytest.mark.parametrize("kind", ["input_quantizer", "weight_quantizer"])
 @pytest.mark.parametrize("action", ["disable", "disable_quant"])
-def test_runtime_quantizer_change_falls_back_then_resumes(monkeypatch, kind, action):
-    import megatron.core.transformer.moe.experts as experts_module
-
-    monkeypatch.setattr(experts_module, "SequentialMLP", _FakeSequentialMLP)
-    reference = _FakeSequentialMLP(num_experts=2, seed=33, cache=True)
+def test_runtime_quantizer_change_falls_back_then_resumes(kind, action):
+    reference = _LocalExperts(num_experts=2, seed=33, cache=True)
     candidate = copy.deepcopy(reference)
     assert batched.enable_batched_expert_qdq(candidate) == 1
     batches = _batches([[3, 5], [4, 2]], _generator(34))
@@ -428,11 +365,8 @@ def test_runtime_quantizer_change_falls_back_then_resumes(monkeypatch, kind, act
 
 
 @pytest.mark.parametrize("flag", ["_if_calib", "_rotate", "_pre_quant_scale", "_fake_quant"])
-def test_runtime_transforms_preserve_original_forward(monkeypatch, flag):
-    import megatron.core.transformer.moe.experts as experts_module
-
-    monkeypatch.setattr(experts_module, "SequentialMLP", _FakeSequentialMLP)
-    module = _FakeSequentialMLP(num_experts=2, seed=35, cache=True)
+def test_runtime_transforms_preserve_original_forward(flag):
+    module = _LocalExperts(num_experts=2, seed=35, cache=True)
 
     def original(*args):
         return "original", None
@@ -448,50 +382,20 @@ def test_runtime_transforms_preserve_original_forward(monkeypatch, flag):
 
 
 def test_batched_forward_restores_quantizer_flags_when_the_forward_raises():
-    module = _FakeSequentialMLP(num_experts=2, seed=13, cache=False)
-    module.local_experts[1].linear_fc2.input_quantizer._disabled = True  # pre-existing state must survive
-    hidden = _expert_sorted_rows([4, 4], HIDDEN, _generator(14))
-    # Counts that do not cover all rows make the batched QDQ raise after the flags were set.
-    with pytest.raises((RuntimeError, IndexError)):
-        batched.batched_experts_forward(module, hidden, torch.tensor([4, 3]), torch.rand(8), batch_weights=False)
-    flags = [lin.input_quantizer._disabled for e in module.local_experts for lin in (e.linear_fc1, e.linear_fc2)]
-    assert flags == [False, False, False, True]
+    module = _LocalExperts(num_experts=2, seed=13, cache=False)
+    assert batched.enable_batched_expert_qdq(module) == 1
+    with (
+        patch.object(module.local_experts[1].linear_fc2, "forward", side_effect=RuntimeError("fc2 failed")),
+        pytest.raises(RuntimeError, match="fc2 failed"),
+    ):
+        module(*_batches([[4, 4]], _generator(14))[0])
+    for expert in module.local_experts:
+        assert expert.linear_fc1.input_quantizer.is_enabled
+        assert expert.linear_fc2.input_quantizer.is_enabled
 
 
-def test_unsupported_configurations_are_named():
-    def stub(**overrides):
-        config = dict(
-            use_te_activation_func=False,
-            bias_activation_fusion=False,
-            add_bias_linear=False,
-            moe_apply_probs_on_input=False,
-            fp8=None,
-            fp4=None,
-            gated_linear_unit=True,
-            activation_func_clamp_value=None,
-            activation_func=F.silu,
-        )
-        config.update(overrides)
-        return SimpleNamespace(num_local_experts=8, config=SimpleNamespace(**config))
-
-    assert batched._unsupported_reasons(stub()) == []
-    assert batched._unsupported_reasons(stub(bias_activation_fusion=True)) == []  # fused gated SiLU is supported
-    assert "config.bias_activation_fusion=True with a non-SiLU activation" in batched._unsupported_reasons(
-        stub(bias_activation_fusion=True, activation_func=F.gelu)
-    )
-    assert "config.add_bias_linear=True" in batched._unsupported_reasons(stub(add_bias_linear=True))
-    assert "config.gated_linear_unit=False" in batched._unsupported_reasons(stub(gated_linear_unit=False))
-    assert "config.fp8 is set" in batched._unsupported_reasons(stub(fp8="e4m3"))
-    single = stub()
-    single.num_local_experts = 1
-    assert "num_local_experts <= 1" in batched._unsupported_reasons(single)
-
-
-def test_enable_and_disable_toggle_the_forward_without_touching_state(monkeypatch):
-    import megatron.core.transformer.moe.experts as experts_module
-
-    monkeypatch.setattr(experts_module, "SequentialMLP", _FakeSequentialMLP)
-    module = _FakeSequentialMLP(num_experts=3, seed=15, cache=True)
+def test_enable_and_disable_toggle_the_forward_without_touching_state():
+    module = _LocalExperts(num_experts=3, seed=15, cache=True)
     state_before = {key: value.clone() for key, value in module.state_dict().items()}
     model = torch.nn.ModuleList([module])
     hidden = _expert_sorted_rows([5, 7, 4], HIDDEN, _generator(16))
@@ -500,7 +404,7 @@ def test_enable_and_disable_toggle_the_forward_without_touching_state(monkeypatc
     with torch.no_grad():
         expected = module(hidden, counts, probs)[0]
         assert batched.enable_batched_expert_qdq(model) == 1
-        assert isinstance(module.forward.__func__, type(batched._batched_sequential_forward))
+        assert module.forward.__func__ is batched._batched_sequential_forward
         assert torch.equal(module(hidden, counts, probs)[0], expected)
         clone = copy.deepcopy(module)
         assert clone.forward.__self__ is clone  # the bound method follows a deep copy
@@ -513,15 +417,29 @@ def test_enable_and_disable_toggle_the_forward_without_touching_state(monkeypatc
     assert all(torch.equal(state_before[key], value) for key, value in module.state_dict().items())
 
 
-def test_enable_refuses_unsupported_nvfp4_experts_and_skips_other_modules(monkeypatch):
-    import megatron.core.transformer.moe.experts as experts_module
+@pytest.mark.parametrize(
+    "overrides,reason",
+    [
+        ({"activation_func": F.gelu}, "non-SiLU"),
+        ({"activation_func": F.gelu, "bias_activation_fusion": True}, "non-SiLU"),
+        ({"add_bias_linear": True}, "add_bias_linear"),
+        ({"gated_linear_unit": False}, "gated_linear_unit"),
+        ({"moe_apply_probs_on_input": True}, "moe_apply_probs_on_input"),
+        ({"fp8": "e4m3"}, "fp8"),
+    ],
+)
+def test_enable_validates_all_chunks_before_patching(overrides, reason):
+    valid = _LocalExperts(2, seed=17, cache=False)
+    unsupported = _LocalExperts(2, seed=18, cache=False)
+    vars(unsupported.config).update(overrides)
+    with pytest.raises(NotImplementedError, match=reason):
+        batched.enable_batched_expert_qdq([valid, unsupported])
+    assert "forward" not in valid.__dict__
 
-    monkeypatch.setattr(experts_module, "SequentialMLP", _FakeSequentialMLP)
-    unsupported = _FakeSequentialMLP(num_experts=2, seed=18, cache=False)
-    unsupported.config.add_bias_linear = True
-    with pytest.raises(NotImplementedError, match="add_bias_linear"):
-        batched.enable_batched_expert_qdq(torch.nn.ModuleList([unsupported]))
 
-    unquantized = _FakeSequentialMLP(num_experts=2, seed=19, cache=False)
+def test_enable_rejects_single_expert_and_skips_unquantized_layers():
+    with pytest.raises(NotImplementedError, match="num_local_experts"):
+        batched.enable_batched_expert_qdq(_LocalExperts(1, seed=18, cache=False))
+    unquantized = _LocalExperts(num_experts=2, seed=19, cache=False)
     unquantized.local_experts[0].linear_fc1.input_quantizer.disable()
     assert batched.enable_batched_expert_qdq(torch.nn.ModuleList([unquantized])) == 0

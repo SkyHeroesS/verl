@@ -98,7 +98,7 @@ def _mxfp4_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
 
 
 class _Nvfp4FakeQuant(torch.autograd.Function):
-    """compressed-tensors-compatible NVFP4 QDQ with an explicit global scale."""
+    """NVFP4 QDQ with a tensor scale or one scale per flattened row."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
@@ -119,23 +119,13 @@ class _Nvfp4FakeQuant(torch.autograd.Function):
         x2d = x.reshape(-1, shape[-1])
         groups = x2d.unflatten(-1, (-1, 16))
         min_vals, max_vals = groups.amin(dim=-1), groups.amax(dim=-1)
-        scale, zero_point = calculate_qparams(
-            min_vals.float(),
-            max_vals.float(),
-            args,
-            global_scale=global_scale.float(),
-        )
-        return (
-            fake_quantize(
-                x2d,
-                scale,
-                zero_point,
-                args,
-                global_scale=global_scale.float(),
-            )
-            .reshape(shape)
-            .to(x.dtype)
-        )
+        # A scalar broadcasts in both calls. Row scales must cover [rows, groups]
+        # for qparams and [rows, groups, 16] for fake_quantize.
+        global_scale = global_scale.float()
+        scale, zero_point = calculate_qparams(min_vals.float(), max_vals.float(), args, global_scale=global_scale)
+        if global_scale.ndim == 2:
+            global_scale = global_scale.unsqueeze(-1)
+        return fake_quantize(x2d, scale, zero_point, args, global_scale=global_scale).reshape(shape).to(x.dtype)
 
     @staticmethod
     def backward(ctx, grad):
@@ -203,11 +193,7 @@ class _NVFP4WeightCache:
         return entry is None or entry[1] != weight._version
 
     def prefill(self, key: tuple, weight: torch.Tensor, quantized: torch.Tensor) -> None:
-        """Store a QDQ computed outside ``quantize`` (the batched expert pre-pass).
-
-        The next lookup of ``key`` is then counted as the fill it replaces rather than as a hit, so the
-        counters match the per-expert path: ``lookups == hits + fills + bypasses``.
-        """
+        """Count a batched fill on first use, not as an extra hit."""
         self.entries[key] = (weight.detach(), weight._version, quantized)
         self.prefilled.add(key)
 
@@ -246,7 +232,7 @@ class _NVFP4WeightCache:
         else:
             quantized = self.entries[key][2]
             if key in self.prefilled:
-                self.prefilled.discard(key)
+                self.prefilled.remove(key)
                 self.fills += 1
             else:
                 self.hits += 1

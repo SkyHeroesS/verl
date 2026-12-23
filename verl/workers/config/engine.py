@@ -136,12 +136,8 @@ class QATEngineConfig(BaseConfig):
         quantization_config_path (Optional[str]): Path to quantization config JSON for vLLM
         cache_weight_quantization (bool): Cache Megatron NVFP4 weight QDQ within each
             microbatch schedule. Trades an extra local weight copy for fewer QDQ calls.
-        batched_expert_qdq (bool): Megatron NVFP4 QAT only. Quantize the activations of a
-            layer's local experts with one QDQ call per linear instead of one per expert, and
-            fill the weight cache with one batched call per layer. Numerically identical to the
-            per-expert path (bitwise); it removes per-call launch latency, which dominates when
-            each expert sees few tokens. Needs gated-SiLU experts without bias (fused or unfused
-            activation) and fails at startup otherwise; default False.
+        batched_expert_qdq (bool): Batch NVFP4 activation QDQ and eligible weight-cache
+            fills across local gated-SiLU SequentialMLP experts.
     """
 
     enable: bool = False
@@ -154,11 +150,11 @@ class QATEngineConfig(BaseConfig):
     batched_expert_qdq: bool = False
 
     def __post_init__(self):
-        """Restrict weight caching to the supported Megatron NVFP4 QAT backend."""
-        if self.cache_weight_quantization and (not self.enable or self.mode != "nvfp4"):
-            raise ValueError("cache_weight_quantization requires enabled Megatron QAT with mode='nvfp4'")
-        if self.batched_expert_qdq and (not self.enable or self.mode != "nvfp4"):
-            raise ValueError("batched_expert_qdq requires enabled Megatron QAT with mode='nvfp4'")
+        """Restrict both optimizations to enabled NVFP4 QAT."""
+        if not self.enable or self.mode != "nvfp4":
+            for option in ("cache_weight_quantization", "batched_expert_qdq"):
+                if getattr(self, option):
+                    raise ValueError(f"{option} requires enabled Megatron QAT with mode='nvfp4'")
 
 
 @dataclass

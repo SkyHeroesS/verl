@@ -17,29 +17,22 @@ import pytest
 from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig, QATEngineConfig
 
 
-@pytest.mark.parametrize("mode", ["fp8", "mxfp8", "mxfp4", "w4a16"])
-def test_qat_weight_cache_rejects_unsupported_modes(mode):
-    with pytest.raises(ValueError, match="requires enabled Megatron QAT"):
-        QATEngineConfig(enable=True, mode=mode, cache_weight_quantization=True)
+@pytest.mark.parametrize("option", ["cache_weight_quantization", "batched_expert_qdq"])
+@pytest.mark.parametrize("enabled,mode", [(False, "nvfp4"), (True, "fp8"), (True, "mxfp8"), (True, "mxfp4")])
+def test_qat_optimizations_require_enabled_nvfp4(option, enabled, mode):
+    with pytest.raises(ValueError, match=f"{option} requires"):
+        QATEngineConfig(enable=enabled, mode=mode, **{option: True})
 
 
-def test_qat_weight_cache_is_opt_in_and_requires_enabled_nvfp4():
-    assert not QATEngineConfig().cache_weight_quantization
-    with pytest.raises(ValueError, match="requires enabled Megatron QAT"):
-        QATEngineConfig(mode="nvfp4", cache_weight_quantization=True)
-    config = QATEngineConfig(enable=True, mode="nvfp4", cache_weight_quantization=True)
-    assert config.cache_weight_quantization
+@pytest.mark.parametrize("cache,batch", [(True, False), (False, True), (True, True)])
+def test_qat_optimizations_are_independent(cache, batch):
+    config = QATEngineConfig(enable=True, mode="nvfp4", cache_weight_quantization=cache, batched_expert_qdq=batch)
+    assert (config.cache_weight_quantization, config.batched_expert_qdq) == (cache, batch)
 
 
-@pytest.mark.parametrize("kwargs", [{}, {"enable": True, "mode": "fp8"}, {"enable": True, "mode": "mxfp4"}])
-def test_batched_expert_qdq_is_opt_in_and_requires_enabled_nvfp4(kwargs):
-    assert not QATEngineConfig().batched_expert_qdq
-    with pytest.raises(ValueError, match="batched_expert_qdq requires"):
-        QATEngineConfig(batched_expert_qdq=True, **kwargs)
-    config = QATEngineConfig(enable=True, mode="nvfp4", batched_expert_qdq=True)
-    assert config.batched_expert_qdq
-    # Independent of the weight cache: the input QDQ batching also helps without it.
-    assert not config.cache_weight_quantization
+def test_qat_optimizations_are_opt_in():
+    config = QATEngineConfig(enable=True, mode="nvfp4")
+    assert not config.cache_weight_quantization and not config.batched_expert_qdq
 
 
 class TestMcoreEngineConfig:

@@ -12,200 +12,105 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Batched NVFP4 QDQ for Megatron ``SequentialMLP`` experts.
+"""Batch NVFP4 QDQ across Megatron SequentialMLP experts without sharing their scales."""
 
-The per-expert QAT path runs one activation QDQ for each expert linear on every forward
-(fc1 input and fc2 input) and one weight QDQ per expert linear on every weight-cache fill.
-A single QDQ call is about 80 small kernels and six host synchronizations, so with a few
-hundred tokens per expert the step is bound by call latency, not by arithmetic.
-
-This module computes the same numbers with one call per layer and linear. Each expert keeps
-its own tensor-level global scale and the same running-minimum input scale
-(``quantizer._verl_input_global_scale``); only the batching changes. The operations are the
-ones compressed-tensors applies in :func:`verl.utils.qat.modelopt._nvfp4_weight_qdq` and
-:func:`verl.utils.qat.modelopt._nvfp4_input_backend`, with the global scale broadcast per
-row, so results are bit-identical to the per-expert loop.
-
-Scope: NVFP4 QAT on ``SequentialMLP`` experts whose ``MLP`` uses a gated SiLU without bias, with
-or without ``bias_activation_fusion`` (the fused case calls the same ``weighted_bias_swiglu_impl``
-kernel ``MLP.forward`` selects, so results stay identical). Batched weight QDQ applies while a
-weight-cache scope is active (``cache_weight_quantization``); without a cache the weight path stays
-per expert. Unsupported configurations raise instead of silently falling back.
-"""
-
-import logging
 import types
 
 import torch
 import torch.nn.functional as F
+from megatron.core.transformer.mlp import apply_module
 
 from verl.utils.device import get_torch_device
 from verl.utils.qat import modelopt as qat
 
-logger = logging.getLogger(__name__)
-
-_GROUP_SIZE = 16
-_NVFP4_ARGS = None
-_INF: dict = {}
-_APPLY_MODULE = None
-
-
-def _nvfp4_args():
-    """The ``QuantizationArgs`` that ``_Nvfp4FakeQuant`` rebuilds on every call, built once."""
-    global _NVFP4_ARGS
-    if _NVFP4_ARGS is None:
-        from compressed_tensors.quantization import QuantizationArgs
-
-        _NVFP4_ARGS = QuantizationArgs(
-            num_bits=4,
-            type="float",
-            symmetric=True,
-            group_size=_GROUP_SIZE,
-            strategy="tensor_group",
-            dynamic=False,
-            scale_dtype="torch.float8_e4m3fn",
-        )
-    return _NVFP4_ARGS
-
 
 def _gparam_from_amax(amax: torch.Tensor) -> torch.Tensor:
-    """Vector form of ``generate_gparam(-amax, amax)``: the same operations, elementwise."""
+    """Vectorize generate_gparam(-amax, amax), which reshapes its result to a single element."""
     from compressed_tensors.quantization.quant_args import FP4_E2M1_DATA, FP8_E4M3_DATA
 
-    min_vals = torch.min(-amax, torch.zeros_like(amax))
-    max_vals = torch.max(amax, torch.zeros_like(amax))
-    max_val_pos = torch.max(torch.abs(min_vals), torch.abs(max_vals))
-    max_val_pos = torch.clamp(max_val_pos, min=torch.finfo(max_val_pos.dtype).tiny)
-    global_scale = FP8_E4M3_DATA.max * FP4_E2M1_DATA.max / max_val_pos
-    global_scale = torch.nan_to_num(global_scale, nan=1.0, posinf=1.0, neginf=1.0)
-    return global_scale.to(torch.float32)
+    scale = FP8_E4M3_DATA.max * FP4_E2M1_DATA.max / amax.clamp_min(torch.finfo(amax.dtype).tiny)
+    return torch.nan_to_num(scale, nan=1.0, posinf=1.0, neginf=1.0)
 
 
-def _fake_quant_rows(x2d: torch.Tensor, gs_row: torch.Tensor) -> torch.Tensor:
-    """NVFP4 QDQ of ``x2d`` [R, K]; row r uses the global scale ``gs_row[r]``."""
-    from compressed_tensors.quantization.lifecycle.forward import fake_quantize
-    from compressed_tensors.quantization.utils import calculate_qparams
-
-    args = _nvfp4_args()
-    groups = x2d.unflatten(-1, (-1, _GROUP_SIZE))
-    min_vals, max_vals = groups.amin(dim=-1), groups.amax(dim=-1)
-    scale, zero_point = calculate_qparams(min_vals.float(), max_vals.float(), args, global_scale=gs_row.unsqueeze(-1))
-    return fake_quantize(x2d, scale, zero_point, args, global_scale=gs_row.view(-1, 1, 1)).to(x2d.dtype)
-
-
-class _BatchedNvfp4FakeQuant(torch.autograd.Function):
-    """Per-row-scale NVFP4 QDQ with the straight-through gradient of ``_Nvfp4FakeQuant``."""
-
-    @staticmethod
-    def forward(ctx, x2d: torch.Tensor, gs_row: torch.Tensor) -> torch.Tensor:
-        return _fake_quant_rows(x2d, gs_row)
-
-    @staticmethod
-    def backward(ctx, grad):
-        return grad, None
-
-
-def _segment_ids(counts: list[int], device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-expert row counts and the expert id of every row (no host sync: the total is known)."""
-    counts_t = torch.tensor(counts, device=device)
-    ids = torch.repeat_interleave(torch.arange(len(counts), device=device), counts_t, output_size=int(sum(counts)))
-    return counts_t, ids
-
-
-def _inf(device: torch.device) -> torch.Tensor:
-    if device not in _INF:
-        _INF[device] = torch.full((1,), float("inf"), device=device, dtype=torch.float32)
-    return _INF[device]
+def _segment_ids(counts: list[int], device: torch.device) -> torch.Tensor:
+    """Map each sorted row to its expert, reusing the mapping for both linears."""
+    return torch.repeat_interleave(
+        torch.arange(len(counts), device=device), torch.tensor(counts, device=device), output_size=sum(counts)
+    )
 
 
 def batched_nvfp4_input_qdq(
     x2d: torch.Tensor,
     counts: list[int],
-    counts_t: torch.Tensor,
     ids: torch.Tensor,
     quantizers,
 ) -> torch.Tensor:
-    """Fake-quantize expert-sorted rows with one call.
-
-    ``x2d`` holds the rows of expert 0, then expert 1, and so on (``counts`` rows each).
-    Row amax is taken before upcasting, which is exact (``abs`` and ``max`` commute with the
-    widening cast). Each expert's running global scale lives on its own quantizer, as in
-    :func:`verl.utils.qat.modelopt._nvfp4_input_backend`; an expert without rows keeps its scale.
-    """
-    device = x2d.device
+    """Apply per-expert running scales to sorted rows. Empty experts keep their observers."""
+    if x2d.numel() == 0:
+        return x2d
     x2d = x2d.contiguous()
-    previous_scales = [getattr(quantizer, "_verl_input_global_scale", None) for quantizer in quantizers]
-    previous = torch.cat([scale.reshape(1) if scale is not None else _inf(device) for scale in previous_scales])
     with torch.no_grad():
-        row_amax = x2d.detach().abs().amax(dim=-1).float()
-        segment_amax = torch.zeros(len(counts), device=device, dtype=torch.float32)
-        segment_amax.scatter_reduce_(0, ids, row_amax, reduce="amax", include_self=True)
+        row_amax = x2d.abs().amax(dim=-1).float()
+        segment_amax = row_amax.new_zeros(len(counts))
+        segment_amax.scatter_reduce_(0, ids, row_amax, reduce="amax")
         current = _gparam_from_amax(segment_amax)
-        current = torch.where(counts_t > 0, torch.minimum(previous, current), previous)
-        gs_row = current[ids]
-    output = _BatchedNvfp4FakeQuant.apply(x2d, gs_row)
-    for index, quantizer in enumerate(quantizers):
-        if counts[index] > 0:
+        previous = [getattr(q, "_verl_input_global_scale", None) for q in quantizers]
+        if any(scale is not None for scale in previous):
+            # Observer tensors are not buffers and may still be on the pre-offload device.
+            prior = torch.cat(
+                [
+                    scale.to(current.device).reshape(1) if count and scale is not None else current[i : i + 1]
+                    for i, (count, scale) in enumerate(zip(counts, previous, strict=True))
+                ]
+            )
+            current = torch.minimum(prior, current)
+    output = qat._Nvfp4FakeQuant.apply(x2d, current[ids].unsqueeze(-1))
+    for index, (count, quantizer) in enumerate(zip(counts, quantizers, strict=True)):
+        if count:
             quantizer._verl_input_global_scale = current[index : index + 1]
     return output
 
 
 def batched_nvfp4_weight_qdq(weights) -> torch.Tensor:
     """Fake-quantize ``E`` equally shaped expert matrices with one call; returns ``[E, N, K]``."""
-    stack = torch.stack(list(weights))
-    experts, rows, cols = stack.shape
+    stack = torch.stack(weights)
     amax = stack.detach().abs().amax(dim=(1, 2)).float()
-    gs_row = _gparam_from_amax(amax).repeat_interleave(rows)
-    return _fake_quant_rows(stack.reshape(experts * rows, cols), gs_row).reshape(experts, rows, cols)
+    gs_row = _gparam_from_amax(amax).repeat_interleave(stack.shape[1])
+    return qat._Nvfp4FakeQuant.apply(stack, gs_row.unsqueeze(-1))
 
 
 def prefill_nvfp4_weight_caches(experts) -> None:
-    """Fill every local expert's active weight cache with one batched QDQ per linear.
-
-    Entries have the same key and value layout as ``_NVFP4WeightCache.quantize`` writes, and
-    the per-expert lookups that follow are counted as the fills they replace (see
-    ``_NVFP4WeightCache.prefill``), so cache telemetry does not depend on this path. Entries
-    that are already current are kept. Nothing is done outside a cache scope, in inference mode, under
-    ``torch.compile`` or while a CUDA graph is captured: the per-expert path bypasses the cache
-    in those cases.
-    """
+    """Quantize only missing weights, once per linear, inside an eager cache scope."""
     if torch.compiler.is_compiling() or torch.is_inference_mode_enabled():
         return
+    if experts[0].linear_fc1.weight.is_cuda and get_torch_device().is_current_stream_capturing():
+        return
     for name in ("linear_fc1", "linear_fc2"):
-        modules = [getattr(expert, name) for expert in experts]
-        caches = [module.weight_quantizer._quantizer_cache for module in modules]
-        if not all(isinstance(cache, qat._NVFP4WeightCache) for cache in caches):
-            return
-        weights = [module.weight for module in modules]
-        if weights[0].is_inference() or (weights[0].is_cuda and get_torch_device().is_current_stream_capturing()):
-            return
-        keys = [cache.key_of(weight) for cache, weight in zip(caches, weights, strict=True)]
-        missing = [
-            index
-            for index, (cache, key, weight) in enumerate(zip(caches, keys, weights, strict=True))
-            if cache.needs_fill(key, weight)
-        ]
+        missing = []
+        for expert in experts:
+            linear = getattr(expert, name)
+            cache = linear.weight_quantizer._quantizer_cache
+            if not isinstance(cache, qat._NVFP4WeightCache):
+                return
+            weight = linear.weight
+            if weight.is_inference() or not weight.is_contiguous():
+                # ModelOpt materializes non-contiguous views before calling the backend.
+                continue
+            key = cache.key_of(weight)
+            if cache.needs_fill(key, weight):
+                missing.append((cache, key, weight))
         if not missing:
             continue
         with torch.no_grad():
-            quantized = batched_nvfp4_weight_qdq([weights[i] for i in missing])
-        for position, index in enumerate(missing):
-            caches[index].prefill(keys[index], weights[index], quantized[position])
-
-
-def _apply_module(module):
-    global _APPLY_MODULE
-    if _APPLY_MODULE is None:
-        from megatron.core.transformer import mlp as mlp_module
-
-        _APPLY_MODULE = mlp_module.apply_module
-    return _APPLY_MODULE(module)
+            quantized = batched_nvfp4_weight_qdq([weight for _, _, weight in missing])
+        for (cache, key, weight), result in zip(missing, quantized.unbind(), strict=True):
+            cache.prefill(key, weight, result)
 
 
 def _fc1_activation(mlp, hidden: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
     """``MLP.forward`` up to linear_fc2 for gated SiLU with a per-token scale (fused or unfused)."""
     config = mlp.config
-    intermediate, bias = _apply_module(mlp.linear_fc1)(hidden)
+    intermediate, bias = apply_module(mlp.linear_fc1)(hidden)
     if config.bias_activation_fusion:
         # The kernel MLP.forward selects for gated SiLU with a per-token scale; it handles the dtype itself.
         from megatron.core.fusions.fused_bias_swiglu import weighted_bias_swiglu_impl
@@ -217,36 +122,33 @@ def _fc1_activation(mlp, hidden: torch.Tensor, probs: torch.Tensor) -> torch.Ten
         intermediate = intermediate + bias
     x_glu, x_linear = torch.chunk(intermediate, 2, dim=-1)
     intermediate = config.activation_func(x_glu) * (x_linear + config.glu_linear_offset)
-    original_dtype = intermediate.dtype
-    intermediate = intermediate * probs.unsqueeze(-1)
-    return intermediate.to(original_dtype)
+    return (intermediate * probs.unsqueeze(-1)).to(intermediate.dtype)
 
 
 def batched_experts_forward(module, permuted_local_hidden_states, tokens_per_expert, permuted_probs, batch_weights):
     """``SequentialMLP.forward`` with batched NVFP4 input (and optionally weight) QDQ."""
     experts = module.local_experts
     counts = tokens_per_expert.tolist()
-    device = permuted_local_hidden_states.device
-    quantizers = [linear.input_quantizer for expert in experts for linear in (expert.linear_fc1, expert.linear_fc2)]
+    ids = _segment_ids(counts, permuted_local_hidden_states.device)
+    fc1_quantizers = [expert.linear_fc1.input_quantizer for expert in experts]
+    fc2_quantizers = [expert.linear_fc2.input_quantizer for expert in experts]
+    quantizers = fc1_quantizers + fc2_quantizers
     flags = [quantizer._disabled for quantizer in quantizers]
-    for quantizer in quantizers:  # the per-expert input QDQ must not run again; restored on exit
-        quantizer._disabled = True
     try:
+        for quantizer in quantizers:
+            quantizer._disabled = True  # Each input has already been quantized when it reaches the linear.
         if batch_weights:
             prefill_nvfp4_weight_caches(experts)
-        counts_t, ids = _segment_ids(counts, device)
-        fc1_quantizers = [expert.linear_fc1.input_quantizer for expert in experts]
-        fc2_quantizers = [expert.linear_fc2.input_quantizer for expert in experts]
-        x_q = batched_nvfp4_input_qdq(permuted_local_hidden_states, counts, counts_t, ids, fc1_quantizers)
+        x_q = batched_nvfp4_input_qdq(permuted_local_hidden_states, counts, ids, fc1_quantizers)
         probs_list = torch.split(permuted_probs, counts)
         intermediates = [
             _fc1_activation(expert, tokens, probs)
             for expert, tokens, probs in zip(experts, torch.split(x_q, counts), probs_list, strict=True)
         ]
-        z_q = batched_nvfp4_input_qdq(torch.cat(intermediates, dim=0), counts, counts_t, ids, fc2_quantizers)
+        z_q = batched_nvfp4_input_qdq(torch.cat(intermediates, dim=0), counts, ids, fc2_quantizers)
         outputs = []
         for expert, z in zip(experts, torch.split(z_q, counts), strict=True):
-            output, output_bias = _apply_module(expert.linear_fc2)(z)
+            output, output_bias = apply_module(expert.linear_fc2)(z)
             assert output_bias is None, "batched experts do not support expert bias"
             outputs.append(output)
         return torch.cat(outputs, dim=0), None
@@ -281,8 +183,8 @@ def _unsupported_reasons(module) -> list[str]:
     for flag in ("use_te_activation_func", "add_bias_linear", "moe_apply_probs_on_input"):
         if getattr(config, flag, False):
             reasons.append(f"config.{flag}=True")
-    if getattr(config, "bias_activation_fusion", False) and config.activation_func is not F.silu:
-        reasons.append("config.bias_activation_fusion=True with a non-SiLU activation")
+    if config.activation_func is not F.silu:
+        reasons.append("non-SiLU activation")
     for flag in ("fp8", "fp4"):
         if getattr(config, flag, None):
             reasons.append(f"config.{flag} is set")
@@ -330,7 +232,7 @@ def enable_batched_expert_qdq(model, *, batch_weights: bool = True) -> int:
     from megatron.core.transformer.moe.experts import SequentialMLP
 
     chunks = model if isinstance(model, list) else [model]
-    patched = 0
+    targets = []
     for chunk in chunks:
         # Megatron DDP waits for each parameter bucket in the owning Linear's
         # forward pre-hook. Reading all experts here would precede those waits;
@@ -347,12 +249,15 @@ def enable_batched_expert_qdq(model, *, batch_weights: bool = True) -> int:
                 raise NotImplementedError(
                     "batched_expert_qdq is not supported for this SequentialMLP: " + ", ".join(reasons)
                 )
-            if "_verl_original_forward" not in module.__dict__:
-                module._verl_original_forward = module.__dict__.get("forward")
-            module._verl_batch_expert_weights = batch_weights and not overlap
-            module.forward = types.MethodType(_batched_sequential_forward, module)
-            patched += 1
-    return patched
+            targets.append((module, batch_weights and not overlap))
+
+    # Validate all chunks before replacing any forward.
+    for module, prefill in targets:
+        if "_verl_original_forward" not in module.__dict__:
+            module._verl_original_forward = module.__dict__.get("forward")
+        module._verl_batch_expert_weights = prefill
+        module.forward = types.MethodType(_batched_sequential_forward, module)
+    return len(targets)
 
 
 def disable_batched_expert_qdq(model) -> int:
