@@ -1,6 +1,7 @@
 # NVFP4 QAT
 
-Last updated: 10/21/2026
+Last updated: 12/23/2026
+
 verl supports NVFP4 as **W4A4 routed experts** on Blackwell:
 
 - trainer: Megatron + ModelOpt QAT
@@ -20,6 +21,7 @@ actor_rollout_ref:
       qat:
         enable: true
         mode: nvfp4
+        cache_weight_quantization: false
   rollout:
     quantization:
       linear: null
@@ -37,44 +39,19 @@ vLLM's fused MoE loader.
 
 ## Optional weight QDQ cache
 
-For Megatron NVFP4 QAT, enable:
+Set `cache_weight_quantization: true` to reuse each expert weight's
+quantize-dequantize (QDQ) result across microbatches and recomputation in one
+Megatron schedule. Each use preserves the straight-through gradient. Activation
+QDQ and its observer still run on every forward. The cache is released on exit,
+including on errors, before the optimizer updates weights.
 
-```yaml
-actor_rollout_ref:
-  actor:
-    megatron:
-      qat:
-        enable: true
-        mode: nvfp4
-        cache_weight_quantization: true
-```
+Budget two extra bytes per cached BF16 element, not packed FP4 storage.
+Compilation, CUDA graph capture and inference mode bypass the cache.
 
-Weights do not change while a mini-batch's microbatches accumulate gradients.
-This option quantizes each local expert weight once during that schedule and
-reuses its detached quantize-dequantize (QDQ) values for subsequent forwards,
-including activation recomputation. Each use attaches a fresh straight-through
-gradient to the current weight. Activation quantization and the running
-activation-scale observer still execute on every forward.
-
-The cache is shared by the schedule's virtual pipeline chunks and released on
-normal or exceptional exit before an optimizer update. An expert's storage address, view geometry, dtype, device and
-tensor version distinguish its entry from other experts using the same ModelOpt
-quantizer. Tensor version checks do not replace this lifetime boundary:
-distributed optimizers may update weights through `.data`.
-
-The default is `false`. Cached values use the original weight dtype, usually
-BF16, so allow approximately two extra bytes per cached local weight element.
-They are not packed four-bit weights. Cache lookup does not change the QDQ
-rules, GEMM precision, optimizer, or rollout format. Compiled and CUDA-graph
-capture paths bypass the Python cache and retain QDQ in the graph.
-
-Learner metrics prefixed with `qat_cache/` report lookups, hits, fills,
-bypasses, clears, retained entries and bytes for each schedule. Intended eager
-experiments should observe zero bypasses and one fill per cached weight.
-
-Compare learner wall time and peak allocated memory with this option on and
-off at the same microbatch count. Fewer QDQ calls do not by themselves establish
-an end-to-end RL speedup; rollout, communication, and optimizer costs remain.
+`qat_cache/*` is sampled before cleanup on the output ranks (last pipeline
+stage, TP and CP rank zero). Across data-parallel ranks, counts (`lookups`,
+`hits`, `fills`, `bypasses`) are averaged; retained `entries` and `bytes` use
+the maximum. These are not whole-model totals.
 
 ## Optional batched expert QDQ
 

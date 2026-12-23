@@ -37,10 +37,12 @@ from verl.workers.engine.megatron.transformer_impl import MegatronEngine
 # isort: on
 
 
-@pytest.mark.parametrize("enabled", [False, True])
 @pytest.mark.parametrize("forward_only", [False, True])
-@pytest.mark.parametrize("fail", [False, True])
-def test_engine_bounds_weight_cache_to_one_schedule(monkeypatch, enabled, forward_only, fail):
+@pytest.mark.parametrize(
+    "enabled,output_rank,fail",
+    [(False, True, False), (True, True, False), (True, False, False), (True, True, True), (False, True, True)],
+)
+def test_engine_bounds_weight_cache_to_one_schedule(monkeypatch, enabled, output_rank, forward_only, fail):
     model = torch.nn.Module()
     model.weight = torch.nn.Parameter(torch.randn(16, 32))
     weight_cfg = next(
@@ -65,7 +67,7 @@ def test_engine_bounds_weight_cache_to_one_schedule(monkeypatch, enabled, forwar
     engine.tf_config = None
     engine.get_data_parallel_group = lambda: None
     engine.get_data_parallel_size = lambda: 1
-    engine.is_mp_src_rank_with_outputs = lambda: False
+    engine.is_mp_src_rank_with_outputs = lambda: output_rank
 
     micro_batches = [TensorDict({"loss_mask": torch.ones(1, 2)}, batch_size=[1]) for _ in range(4)]
     monkeypatch.setattr(transformer_impl, "get_device_id", lambda: "cpu")
@@ -74,7 +76,7 @@ def test_engine_bounds_weight_cache_to_one_schedule(monkeypatch, enabled, forwar
     monkeypatch.setattr(transformer_impl.mpu, "is_pipeline_last_stage", lambda **kwargs: True)
     monkeypatch.setattr(transformer_impl, "prepare_micro_batches", lambda **kwargs: (micro_batches, None))
     monkeypatch.setattr(transformer_impl, "make_batch_generator", lambda *args, **kwargs: iter(micro_batches))
-    monkeypatch.setattr(transformer_impl, "postprocess_batch_func", lambda output_lst, **kwargs: output_lst)
+    monkeypatch.setattr(transformer_impl, "postprocess_batch_func", lambda **kwargs: {"metrics": {}})
 
     def schedule(**kwargs):
         assert kwargs["forward_only"] == forward_only
@@ -97,70 +99,30 @@ def test_engine_bounds_weight_cache_to_one_schedule(monkeypatch, enabled, forwar
                 engine.forward_backward_batch(data, loss_function=lambda: None, forward_only=forward_only)
         else:
             output = engine.forward_backward_batch(data, loss_function=lambda: None, forward_only=forward_only)
-            assert len(output) == 4
-        assert qdq.call_count == (1 if enabled else 2 if fail else 4)
+        forwards = 2 if fail else len(micro_batches)
+        assert qdq.call_count == (1 if enabled else forwards)
     assert model.weight_quantizer._quantizer_cache is None
     assert (model.weight.grad is None) == forward_only
 
-
-def test_engine_reports_cache_telemetry_as_aggregatable_metrics(monkeypatch):
-    """train_mini_batch aggregates per-DP-rank lists of Metric; bare numbers crash it (TypeError)."""
-    model = torch.nn.Module()
-    model.weight = torch.nn.Parameter(torch.randn(16, 32))
-    weight_cfg = next(
-        entry["cfg"]
-        for entry in qat.build_quantize_config("nvfp4")["quant_cfg"]
-        if entry["quantizer_name"].endswith("weight_quantizer") and entry.get("enable", True)
-    )
-    model.weight_quantizer = TensorQuantizer(QuantizerAttributeConfig(**weight_cfg))
-
-    engine = object.__new__(MegatronEngine)
-    engine.module = [model]
-    engine._qat_enabled = True
-    engine._qat_config = QATEngineConfig(enable=True, mode="nvfp4", cache_weight_quantization=True)
-    engine.engine_config = SimpleNamespace(
-        context_parallel_size=1,
-        dynamic_context_parallel=False,
-        pad_bshd_to_minibatch_max=False,
-        use_remove_padding=True,
-        router_replay=SimpleNamespace(mode="disabled"),
-    )
-    engine.model_config = SimpleNamespace(mtp=SimpleNamespace(enable=False))
-    engine.tf_config = None
-    engine.get_data_parallel_group = lambda: None
-    engine.get_data_parallel_size = lambda: 1
-    engine.is_mp_src_rank_with_outputs = lambda: True
-
-    micro_batches = [TensorDict({"loss_mask": torch.ones(1, 2)}, batch_size=[1]) for _ in range(4)]
-    monkeypatch.setattr(transformer_impl, "get_device_id", lambda: "cpu")
-    monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
-    monkeypatch.setattr(transformer_impl.mpu, "get_virtual_pipeline_model_parallel_world_size", lambda: None)
-    monkeypatch.setattr(transformer_impl.mpu, "is_pipeline_last_stage", lambda **kwargs: True)
-    monkeypatch.setattr(transformer_impl, "prepare_micro_batches", lambda **kwargs: (micro_batches, None))
-    monkeypatch.setattr(transformer_impl, "make_batch_generator", lambda *args, **kwargs: iter(micro_batches))
-    monkeypatch.setattr(transformer_impl, "postprocess_batch_func", lambda output_lst, **kwargs: {"metrics": {}})
-
-    def schedule(**kwargs):
-        for _ in range(kwargs["num_microbatches"]):
-            model.weight_quantizer(model.weight).square().mean().backward()
-        return [{"metrics": {}} for _ in range(kwargs["num_microbatches"])]
-
-    monkeypatch.setattr(transformer_impl, "get_forward_backward_func", lambda: schedule)
-    data = TensorDict({"loss_mask": torch.ones(4, 2)}, batch_size=[4])
-    output = engine.forward_backward_batch(data, loss_function=lambda: None, forward_only=False)
+    if fail:
+        return
+    metrics = output["metrics"]
+    if not (enabled and output_rank):
+        assert not metrics
+        return
 
     expected = {
         "qat_cache/lookups": 4,
         "qat_cache/hits": 3,
         "qat_cache/fills": 1,
         "qat_cache/bypasses": 0,
-        "qat_cache/clears": 0,
         "qat_cache/entries": 1,
-        "qat_cache/bytes": 16 * 32 * 4,
+        "qat_cache/bytes": model.weight.numel() * model.weight.element_size(),
     }
-    metrics = output["metrics"]
-    assert {key: metrics[key].values for key in expected} == {key: [value] for key, value in expected.items()}
-    assert all(isinstance(metrics[key], Metric) for key in expected)
-    # What train_mini_batch does with the per-DP-rank lists these become (two identical ranks here).
+    assert {key: value.values for key, value in metrics.items()} == {key: [v] for key, v in expected.items()}
+    # An idle DP peer contributes zero to mean counts, but cannot lower peak storage.
     for key, value in expected.items():
-        assert float(Metric.aggregate_dp([metrics[key], metrics[key]])) == value
+        metric = metrics[key]
+        peer = Metric(aggregation=metric.aggregation, value=0)
+        expected_dp = value if key in ("qat_cache/entries", "qat_cache/bytes") else value / 2
+        assert Metric.aggregate_dp([metric, peer]) == expected_dp

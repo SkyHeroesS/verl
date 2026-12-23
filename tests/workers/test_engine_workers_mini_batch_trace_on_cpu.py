@@ -30,7 +30,6 @@ import torch
 from tensordict import TensorDict
 
 from verl.utils import tensordict_utils as tu
-from verl.utils.metric.utils import Metric
 from verl.workers.engine_workers import TrainingWorker
 
 
@@ -95,33 +94,6 @@ def test_update_loop_names_each_mini_batch(monkeypatch):
     # The profiler is advanced once per mini-batch -- the unit a torch.profiler.schedule
     # sub-samples the update loop by.
     assert worker.profiler.step.call_count == len(mini_batches)
-
-
-def test_update_loop_aggregates_dp_lists_of_cache_telemetry(monkeypatch):
-    """qat_cache/* metrics arrive as one Metric per data-parallel rank and must not crash the aggregation."""
-    mini_batches = [TensorDict({}, batch_size=[]) for _ in range(2)]
-    monkeypatch.setattr(tu, "make_iterator", lambda data, **kwargs: iter(mini_batches))
-    _record_names(monkeypatch)
-
-    def per_mini_batch_output(fills, entries):
-        metrics = {
-            "qat_cache/fills": [Metric(aggregation="sum", value=fills)] * 2,
-            "qat_cache/entries": [Metric(aggregation="max", value=entries)] * 2,
-            "actor/loss": [[0.5, 0.25], [0.5, 0.25]],  # list per DP rank of per-microbatch values
-        }
-        return tu.get_tensordict(tensor_dict={}, non_tensor_dict={"metrics": metrics})
-
-    outputs = iter([per_mini_batch_output(3, 0), per_mini_batch_output(5, 1)])
-    worker = _worker(_engine(is_mp_src_rank_with_outputs=lambda: True))
-    worker.train_batch = lambda batch: next(outputs)
-
-    data = TensorDict({}, batch_size=[2])
-    tu.assign_non_tensor(data, num_mini_batch=2)
-    metrics = tu.get(TrainingWorker.train_mini_batch(worker, data), "metrics")
-
-    assert [float(value) for value in metrics["qat_cache/fills"]] == [3.0, 5.0]
-    assert [float(value) for value in metrics["qat_cache/entries"]] == [0.0, 1.0]
-    assert metrics["actor/loss"] == [0.5, 0.25, 0.5, 0.25] * 2  # existing metrics keep their flattening
 
 
 def test_forward_only_stage_is_not_a_profiler_step():
