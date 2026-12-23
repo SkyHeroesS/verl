@@ -69,6 +69,9 @@ experts, bias-free gated SiLU (fused or unfused) and `moe_apply_probs_on_input`
 disabled. Unmatched layers are skipped; unsupported configurations on matched
 layers raise at setup. If a quantizer is disabled, calibrating or applying a
 transform, the layer uses its original forward until ordinary QDQ resumes.
+Custom expert forwards and expert output hooks also prevent batching. The
+batched path calls the linears directly, so leave it disabled if your model
+depends on custom pre-hooks or backward hooks on the enclosing expert MLP.
 
 ## Validation
 

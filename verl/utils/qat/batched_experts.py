@@ -18,7 +18,7 @@ import types
 
 import torch
 import torch.nn.functional as F
-from megatron.core.transformer.mlp import apply_module
+from megatron.core.transformer.mlp import MLP, apply_module
 
 from verl.utils.device import get_torch_device
 from verl.utils.qat import modelopt as qat
@@ -83,7 +83,10 @@ def prefill_nvfp4_weight_caches(experts) -> None:
     """Quantize only missing weights, once per linear, inside an eager cache scope."""
     if torch.compiler.is_compiling() or torch.is_inference_mode_enabled():
         return
-    if experts[0].linear_fc1.weight.is_cuda and get_torch_device().is_current_stream_capturing():
+    first = experts[0].linear_fc1
+    if not isinstance(first.weight_quantizer._quantizer_cache, qat._NVFP4WeightCache):
+        return
+    if first.weight.is_cuda and get_torch_device().is_current_stream_capturing():
         return
     for name in ("linear_fc1", "linear_fc2"):
         missing = []
@@ -97,7 +100,7 @@ def prefill_nvfp4_weight_caches(experts) -> None:
                 # ModelOpt materializes non-contiguous views before calling the backend.
                 continue
             key = cache.key_of(weight)
-            if cache.needs_fill(key, weight):
+            if cache.needs_fill(key, weight) and cache.owns_storage(weight):
                 missing.append((cache, key, weight))
         if not missing:
             continue
@@ -133,7 +136,8 @@ def batched_experts_forward(module, permuted_local_hidden_states, tokens_per_exp
     fc1_quantizers = [expert.linear_fc1.input_quantizer for expert in experts]
     fc2_quantizers = [expert.linear_fc2.input_quantizer for expert in experts]
     quantizers = fc1_quantizers + fc2_quantizers
-    flags = [quantizer._disabled for quantizer in quantizers]
+    # ModelOpt also records _input_dtype in checkpoint metadata on its disabled path.
+    states = [(q._disabled, q._input_dtype) for q in quantizers]
     try:
         for quantizer in quantizers:
             quantizer._disabled = True  # Each input has already been quantized when it reaches the linear.
@@ -153,8 +157,8 @@ def batched_experts_forward(module, permuted_local_hidden_states, tokens_per_exp
             outputs.append(output)
         return torch.cat(outputs, dim=0), None
     finally:
-        for quantizer, flag in zip(quantizers, flags, strict=True):
-            quantizer._disabled = flag
+        for quantizer, state in zip(quantizers, states, strict=True):
+            quantizer._disabled, quantizer._input_dtype = state
 
 
 def _batched_sequential_forward(self, permuted_local_hidden_states, tokens_per_expert, permuted_probs):
@@ -211,6 +215,10 @@ def _can_batch(quantizer, backend: str) -> bool:
 
 def _is_nvfp4_expert(expert) -> bool:
     """Both expert linears must currently be running ordinary NVFP4 QDQ."""
+    # Calling the linears directly must not skip a custom expert forward or output hook.
+    # DDP installs pre-hooks even on parameterless parents; the linear pre-hooks still run.
+    if getattr(expert.forward, "__func__", None) is not MLP.forward or expert._forward_hooks:
+        return False
     for name in ("linear_fc1", "linear_fc2"):
         linear = getattr(expert, name, None)
         if not _can_batch(getattr(linear, "input_quantizer", None), qat._NVFP4_INPUT_BACKEND):

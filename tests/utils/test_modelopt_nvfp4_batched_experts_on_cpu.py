@@ -195,6 +195,17 @@ def test_prefill_is_a_noop_outside_a_cache_scope():
         qdq.assert_not_called()
 
 
+def test_prefill_skips_inference_weights_even_on_later_experts():
+    model = _LocalExperts(2, seed=9, cache=False)
+    linear = model.local_experts[1].linear_fc1
+    with torch.inference_mode():
+        linear.weight = torch.nn.Parameter(linear.weight.clone(), requires_grad=False)
+    with qat.cache_nvfp4_weights(model):
+        batched.prefill_nvfp4_weight_caches(model.local_experts)
+        assert model.local_experts[0].linear_fc1.weight_quantizer._quantizer_cache.entries
+        assert not linear.weight_quantizer._quantizer_cache.entries
+
+
 def _quantizer(suffix):
     config = next(
         entry["cfg"]
@@ -290,6 +301,9 @@ def test_batched_forward_matches_the_per_expert_forward_and_backward(cache, fuse
             ref_linear, cand_linear = getattr(ref_expert, name), getattr(cand_expert, name)
             assert cand_linear.input_quantizer.is_enabled
             assert torch.equal(ref_linear.weight.grad, cand_linear.weight.grad)
+            ref_state = ref_linear.input_quantizer.get_modelopt_state()
+            cand_state = cand_linear.input_quantizer.get_modelopt_state()
+            assert cand_state["_input_dtype"] == ref_state["_input_dtype"]
             # The observed activation scale is what QAT export reads; it must match per expert.
             ref_scale = ref_linear.input_quantizer._verl_input_global_scale
             cand_scale = cand_linear.input_quantizer._verl_input_global_scale
@@ -381,8 +395,23 @@ def test_runtime_transforms_preserve_original_forward(flag):
     assert module.forward is original
 
 
+@pytest.mark.parametrize("override", ["forward", "hook"])
+def test_custom_expert_behavior_uses_original_forward(override):
+    module = _LocalExperts(2, seed=36, cache=False)
+    assert batched.enable_batched_expert_qdq(module) == 1
+    expert = module.local_experts[1]
+    if override == "forward":
+        expert.forward = lambda tokens, probs: (tokens, None)
+    else:
+        expert.register_forward_hook(lambda module, args, output: (args[0], None))
+    hidden, counts, probs = _batches([[3, 5]], _generator(37))[0]
+    output, _ = module(hidden, counts, probs)
+    assert torch.equal(output[3:], hidden[3:])
+
+
 def test_batched_forward_restores_quantizer_flags_when_the_forward_raises():
     module = _LocalExperts(num_experts=2, seed=13, cache=False)
+    module.local_experts[0].linear_fc1.input_quantizer._input_dtype = torch.float32
     assert batched.enable_batched_expert_qdq(module) == 1
     with (
         patch.object(module.local_experts[1].linear_fc2, "forward", side_effect=RuntimeError("fc2 failed")),
@@ -392,6 +421,8 @@ def test_batched_forward_restores_quantizer_flags_when_the_forward_raises():
     for expert in module.local_experts:
         assert expert.linear_fc1.input_quantizer.is_enabled
         assert expert.linear_fc2.input_quantizer.is_enabled
+    assert module.local_experts[0].linear_fc1.input_quantizer.get_modelopt_state()["_input_dtype"] == torch.float32
+    assert module.local_experts[1].linear_fc1.input_quantizer.get_modelopt_state()["_input_dtype"] is None
 
 
 def test_enable_and_disable_toggle_the_forward_without_touching_state():
