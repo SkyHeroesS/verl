@@ -141,6 +141,23 @@ def test_cache_distinguishes_expert_views_and_refreshes_in_place_updates():
         )
 
 
+@pytest.mark.parametrize("grad_enabled", [False, True])
+def test_modelopt_contiguous_copies_do_not_accumulate(grad_enabled):
+    model = _Experts()
+    with torch.set_grad_enabled(grad_enabled), qat.cache_nvfp4_weights(model) as (cache,):
+        for _ in range(4):
+            result = model.weight_quantizer(model.weight[0].T)
+            if grad_enabled:
+                result.sum().backward()
+        assert not cache.entries
+        assert cache.lookups == cache.bypasses == 4
+        model.weight_quantizer(model.weight[0])
+        model.weight_quantizer(model.weight[0])
+        assert (cache.fills, cache.hits) == (1, 1)
+    if grad_enabled:
+        torch.testing.assert_close(model.weight.grad[0], torch.full_like(model.weight[0], 4))
+
+
 def test_cache_snapshot_tracks_live_entries():
     model = _Experts(packed=True)
     with qat.cache_nvfp4_weights(model) as (cache,):

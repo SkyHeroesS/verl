@@ -254,7 +254,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
 
         # TODO: confirm the mtp loss IS same across dp
         for k, v in final_metrics.items():
-            if k.startswith("mtp_losses"):
+            if k.startswith("qat_cache/"):
+                # SFT logs train_batch directly, without PPO's train_mini_batch reduction.
+                final_metrics[k] = float(Metric.aggregate_dp(v if isinstance(v, list) else [v]))
+            elif k.startswith("mtp_losses"):
                 flatten_v = [sublist[0] for sublist in v]  # sublist should be single element
                 final_metrics[k] = sum(flatten_v) / len(flatten_v)
         # compute mfu

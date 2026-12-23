@@ -46,12 +46,14 @@ QDQ and its observer still run on every forward. The cache is released on exit,
 including on errors, before the optimizer updates weights.
 
 Budget two extra bytes per cached BF16 element, not packed FP4 storage.
-Compilation, CUDA graph capture and inference mode bypass the cache.
+Compilation, CUDA graph capture, inference mode and temporary copies of
+non-contiguous weights bypass the cache.
 
 `qat_cache/*` is sampled before cleanup on the output ranks (last pipeline
 stage, TP and CP rank zero). Across data-parallel ranks, counts (`lookups`,
 `hits`, `fills`, `bypasses`) are averaged; retained `entries` and `bytes` use
-the maximum. These are not whole-model totals.
+the maximum. SFT logs these scalars directly; PPO averages them across
+mini-batches. These are not whole-model totals.
 
 ## Validation
 
