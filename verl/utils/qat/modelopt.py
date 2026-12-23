@@ -183,11 +183,9 @@ class _NVFP4WeightCache:
         self.hits = 0
         self.fills = 0
         self.bypasses = 0
-        self.clears = 0
 
     def clear(self) -> None:
         self.entries.clear()
-        self.clears += 1
 
     @staticmethod
     def key_of(weight: torch.Tensor) -> tuple:
@@ -195,7 +193,7 @@ class _NVFP4WeightCache:
         # Include view geometry as well as the address, since experts can be
         # views into a shared parameter buffer. Retaining a detached source
         # prevents its storage address from being recycled while cached.
-        return (weight.data_ptr(), weight.shape, weight.stride(), weight.dtype, weight.device)
+        return (weight.data_ptr(), weight.shape, weight.stride(), weight.dtype, weight.device, weight.is_neg())
 
     def needs_fill(self, key: tuple, weight: torch.Tensor) -> bool:
         entry = self.entries.get(key)
@@ -208,7 +206,6 @@ class _NVFP4WeightCache:
             "hits": self.hits,
             "fills": self.fills,
             "bypasses": self.bypasses,
-            "clears": self.clears,
             "entries": len(self.entries),
             "bytes": sum(entry[2].numel() * entry[2].element_size() for entry in self.entries.values()),
         }
@@ -218,10 +215,12 @@ class _NVFP4WeightCache:
         # Captured/replayed graphs must contain QDQ themselves: Python cache
         # invalidation is not replayed by a graph. Inference tensors have no
         # version counter and may not be saved for a later autograd backward.
-        if torch.compiler.is_compiling() or torch.is_inference_mode_enabled() or weight.is_inference():
-            self.bypasses += 1
-            return _nvfp4_weight_qdq(weight)
-        if weight.is_cuda and get_torch_device().is_current_stream_capturing():
+        if (
+            torch.compiler.is_compiling()
+            or torch.is_inference_mode_enabled()
+            or weight.is_inference()
+            or (weight.is_cuda and get_torch_device().is_current_stream_capturing())
+        ):
             self.bypasses += 1
             return _nvfp4_weight_qdq(weight)
 

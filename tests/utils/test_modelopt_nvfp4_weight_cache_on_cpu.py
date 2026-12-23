@@ -69,7 +69,7 @@ def test_cached_microbatches_match_outputs_gradients_and_adamw_updates(dtype, pa
     baseline = _Experts(dtype, packed)
     cached = copy.deepcopy(baseline)
     optimizers = [torch.optim.AdamW(model.parameters(), lr=0.01) for model in (baseline, cached)]
-    qdq_per_fill = 1 if packed else 3
+    qdq_per_fill = 1 if packed else len(baseline.weight)
 
     for _ in range(2):
         inputs = [torch.randn(3, 2, 32, dtype=dtype) for _ in range(4)]
@@ -77,39 +77,30 @@ def test_cached_microbatches_match_outputs_gradients_and_adamw_updates(dtype, pa
         for model, optimizer, use_cache in zip((baseline, cached), optimizers, (False, True), strict=True):
             optimizer.zero_grad(set_to_none=True)
             outputs, input_grads = [], []
-            ctx = qat.cache_nvfp4_weights(model) if use_cache else nullcontext()
-            with patch.object(qat, "_nvfp4_weight_qdq", wraps=qat._nvfp4_weight_qdq) as weight_qdq:
-                with patch.object(
-                    model.input_quantizer, "forward", wraps=model.input_quantizer.forward
-                ) as input_quantizer:
-                    with ctx:
-                        for value in inputs:
-                            value = value.clone().requires_grad_()
-                            output = (
-                                model(value)
-                                if recompute is None
-                                else checkpoint(model, value, use_reentrant=recompute == "reentrant")
-                            )
-                            output.float().square().mean().backward()
-                            outputs.append(output.detach())
-                            input_grads.append(value.grad.clone())
-                    records.append(
-                        (
-                            outputs,
-                            input_grads,
-                            model.weight.grad.clone(),
-                            weight_qdq.call_count,
-                            input_quantizer.call_count,
-                        )
+            with (
+                patch.object(qat, "_nvfp4_weight_qdq", wraps=qat._nvfp4_weight_qdq) as weight_qdq,
+                patch.object(model.input_quantizer, "forward", wraps=model.input_quantizer.forward) as input_quantizer,
+                qat.cache_nvfp4_weights(model) if use_cache else nullcontext(),
+            ):
+                for value in inputs:
+                    value = value.clone().requires_grad_()
+                    output = (
+                        model(value)
+                        if recompute is None
+                        else checkpoint(model, value, use_reentrant=recompute == "reentrant")
                     )
-            assert getattr(model.weight_quantizer, "_quantizer_cache", None) is None
+                    output.float().square().mean().backward()
+                    outputs.append(output.detach())
+                    input_grads.append(value.grad)
+            if use_cache:
+                assert weight_qdq.call_count == qdq_per_fill
+            else:
+                assert weight_qdq.call_count >= len(inputs) * qdq_per_fill
+            records.append((outputs, input_grads, model.weight.grad, input_quantizer.call_count))
+            assert model.weight_quantizer._quantizer_cache is None
             optimizer.step()
 
-        for expected, actual in zip(records[0][:3], records[1][:3], strict=True):
-            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert records[0][3] >= len(inputs) * qdq_per_fill
-        assert records[1][3] == qdq_per_fill
-        assert records[0][4] == records[1][4]
+        torch.testing.assert_close(records[1], records[0], rtol=0, atol=0)
         torch.testing.assert_close(cached.weight, baseline.weight, rtol=0, atol=0)
         torch.testing.assert_close(
             cached.input_quantizer._verl_input_global_scale,
@@ -138,10 +129,11 @@ def test_cache_handles_no_grad_then_independent_backwards():
 
 def test_cache_distinguishes_expert_views_and_refreshes_in_place_updates():
     model = _Experts()
-    with qat.cache_nvfp4_weights(model):
-        for weight in (model.weight[0], model.weight[1], model.weight[0].T):
-            torch.testing.assert_close(model.weight_quantizer(weight), qat._nvfp4_weight_qdq(weight), rtol=0, atol=0)
-        assert len(model.weight_quantizer._quantizer_cache.entries) == 3
+    with qat.cache_nvfp4_weights(model) as (cache,):
+        # A lazy negative view shares its address, strides and version with the original.
+        for weight in (model.weight[0], model.weight[1], model.weight[0].T, torch._neg_view(model.weight[0])):
+            torch.testing.assert_close(cache.quantize(weight), qat._nvfp4_weight_qdq(weight), rtol=0, atol=0)
+        assert len(cache.entries) == 4
         with torch.no_grad():
             model.weight[0].mul_(2)
         torch.testing.assert_close(
@@ -149,37 +141,21 @@ def test_cache_distinguishes_expert_views_and_refreshes_in_place_updates():
         )
 
 
-def test_cache_snapshot_accounts_for_fills_hits_clears_and_bytes():
+def test_cache_snapshot_tracks_live_entries():
     model = _Experts(packed=True)
-    with qat.cache_nvfp4_weights(model) as caches:
-        cache = caches[0]
-        empty = cache.snapshot()
-        assert empty == {
-            "lookups": 0,
-            "hits": 0,
-            "fills": 0,
+    with qat.cache_nvfp4_weights(model) as (cache,):
+        assert not any(cache.snapshot().values())
+        model.weight_quantizer(model.weight)
+        model.weight_quantizer(model.weight)
+        assert cache.snapshot() == {
+            "lookups": 2,
+            "fills": 1,
+            "hits": 1,
             "bypasses": 0,
-            "clears": 0,
-            "entries": 0,
-            "bytes": 0,
+            "entries": 1,
+            "bytes": model.weight.numel() * model.weight.element_size(),
         }
-
-        model.weight_quantizer(model.weight)
-        model.weight_quantizer(model.weight)
-        populated = cache.snapshot()
-        assert populated["lookups"] == 2
-        assert populated["fills"] == 1
-        assert populated["hits"] == 1
-        assert populated["bypasses"] == 0
-        assert populated["entries"] == 1
-        assert populated["bytes"] == model.weight.numel() * model.weight.element_size()
-        assert populated["lookups"] == populated["fills"] + populated["hits"] + populated["bypasses"]
-
-        cache.clear()
-        cleared = cache.snapshot()
-        assert cleared["clears"] == 1
-        assert cleared["entries"] == 0
-        assert cleared["bytes"] == 0
+    assert cache.snapshot()["entries"] == cache.snapshot()["bytes"] == 0
 
 
 def test_scope_releases_cache_on_exception_and_after_checkpoint_restore():
