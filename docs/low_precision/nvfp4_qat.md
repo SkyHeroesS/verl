@@ -22,6 +22,7 @@ actor_rollout_ref:
         enable: true
         mode: nvfp4
         cache_weight_quantization: false
+        batched_expert_qdq: false
   rollout:
     quantization:
       linear: null
@@ -54,6 +55,23 @@ stage, TP and CP rank zero). Across data-parallel ranks, counts (`lookups`,
 `hits`, `fills`, `bypasses`) are averaged; retained `entries` and `bytes` use
 the maximum. SFT logs these scalars directly; PPO averages them across
 mini-batches. These are not whole-model totals.
+
+## Optional batched expert QDQ
+
+Set `batched_expert_qdq: true` to batch activation QDQ across local experts
+once per linear, without batching the GEMMs. Each expert keeps its own scales;
+empty experts do not update their observers. With the weight cache enabled,
+cache fills are also batched unless DDP overlaps parameter gathering. In that
+case each linear reads its weights only after its gather hook runs.
+
+This requires a fully NVFP4-quantized `SequentialMLP` with multiple local
+experts, bias-free gated SiLU (fused or unfused) and `moe_apply_probs_on_input`
+disabled. Unmatched layers are skipped; unsupported configurations on matched
+layers raise at setup. If a quantizer is disabled, calibrating or applying a
+transform, the layer uses its original forward until ordinary QDQ resumes.
+Custom expert forwards and expert output hooks also prevent batching. The
+batched path calls the linears directly, so leave it disabled if your model
+depends on custom pre-hooks or backward hooks on the enclosing expert MLP.
 
 ## Validation
 

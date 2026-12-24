@@ -156,3 +156,5 @@ qat:
   # Reuse detached NVFP4 weight QDQ within one microbatch schedule (NVFP4 QAT only).
   # Stores an extra copy of local quantized weights in BF16/FP16; disabled by default.
   cache_weight_quantization: false
+  # Batch NVFP4 QDQ across local bias-free gated-SiLU SequentialMLP experts.
+  batched_expert_qdq: false

@@ -98,7 +98,7 @@ def _mxfp4_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
 
 
 class _Nvfp4FakeQuant(torch.autograd.Function):
-    """compressed-tensors-compatible NVFP4 QDQ with an explicit global scale."""
+    """NVFP4 QDQ with a tensor scale or one scale per flattened row."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
@@ -119,23 +119,13 @@ class _Nvfp4FakeQuant(torch.autograd.Function):
         x2d = x.reshape(-1, shape[-1])
         groups = x2d.unflatten(-1, (-1, 16))
         min_vals, max_vals = groups.amin(dim=-1), groups.amax(dim=-1)
-        scale, zero_point = calculate_qparams(
-            min_vals.float(),
-            max_vals.float(),
-            args,
-            global_scale=global_scale.float(),
-        )
-        return (
-            fake_quantize(
-                x2d,
-                scale,
-                zero_point,
-                args,
-                global_scale=global_scale.float(),
-            )
-            .reshape(shape)
-            .to(x.dtype)
-        )
+        # A scalar broadcasts in both calls. Row scales must cover [rows, groups]
+        # for qparams and [rows, groups, 16] for fake_quantize.
+        global_scale = global_scale.float()
+        scale, zero_point = calculate_qparams(min_vals.float(), max_vals.float(), args, global_scale=global_scale)
+        if global_scale.ndim == 2:
+            global_scale = global_scale.unsqueeze(-1)
+        return fake_quantize(x2d, scale, zero_point, args, global_scale=global_scale).reshape(shape).to(x.dtype)
 
     @staticmethod
     def backward(ctx, grad):
@@ -180,6 +170,8 @@ class _NVFP4WeightCache:
     def __init__(self, parameter_storages=None):
         self._parameter_storages = parameter_storages
         self.entries = {}
+        # Keys whose entry was computed ahead of its lookup (see ``prefill``).
+        self.prefilled = set()
         self.lookups = 0
         self.hits = 0
         self.fills = 0
@@ -187,6 +179,7 @@ class _NVFP4WeightCache:
 
     def clear(self) -> None:
         self.entries.clear()
+        self.prefilled.clear()
 
     def owns_storage(self, weight: torch.Tensor) -> bool:
         """Only retain model parameters and views, not ModelOpt's temporary contiguous copies."""
@@ -203,6 +196,11 @@ class _NVFP4WeightCache:
     def needs_fill(self, key: tuple, weight: torch.Tensor) -> bool:
         entry = self.entries.get(key)
         return entry is None or entry[1] != weight._version
+
+    def prefill(self, key: tuple, weight: torch.Tensor, quantized: torch.Tensor) -> None:
+        """Count a batched fill on first use, not as an extra hit."""
+        self.entries[key] = (weight.detach(), weight._version, quantized)
+        self.prefilled.add(key)
 
     def snapshot(self) -> dict[str, int]:
         """Return monotonic counters plus currently retained QDQ bytes."""
@@ -237,10 +235,15 @@ class _NVFP4WeightCache:
             with torch.no_grad():
                 quantized = _nvfp4_weight_qdq(weight).detach()
             self.entries[key] = (weight.detach(), weight._version, quantized)
+            self.prefilled.discard(key)
             self.fills += 1
         else:
             quantized = self.entries[key][2]
-            self.hits += 1
+            if key in self.prefilled:
+                self.prefilled.remove(key)
+                self.fills += 1
+            else:
+                self.hits += 1
         return _CachedWeightSTE.apply(weight, quantized)
 
 
@@ -477,4 +480,13 @@ def apply_qat_to_modules(modules, qat_config):
 
     for i in range(len(modules)):
         modules[i] = apply_qat(modules[i], qat_mode, ignore_patterns=ignore_patterns)
+
+    if _get_qat_field(qat_config, "batched_expert_qdq", False):
+        from verl.utils.qat.batched_experts import enable_batched_expert_qdq
+
+        patched = enable_batched_expert_qdq(modules)
+        if patched:
+            print(f"[QAT] batched expert QDQ enabled on {patched} SequentialMLP module(s)", flush=True)
+        else:
+            print("[QAT] batched_expert_qdq is set but no NVFP4-quantized SequentialMLP was found", flush=True)
     return modules
