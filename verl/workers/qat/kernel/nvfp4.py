@@ -216,9 +216,16 @@ def _fake_quantize_nvfp4_kernel(
 
     amax = tl.max(tl.abs(x), axis=2)
     _, scale, out_scale = _block_scales(amax, tl.zeros_like(amax) + encode[:, None], FAST_MATH)
-    values = _e2m1_value(_e2m1_code(x * out_scale[:, :, None]))
-    out = values * (scale * decode[:, None])[:, :, None]
-    tl.store(out_ptr + offsets, out.to(out_ptr.dtype.element_ty), mask=mask)
+    codes = _e2m1_code(x * out_scale[:, :, None])
+    values = _e2m1_value(codes)
+    out = (values * (scale * decode[:, None])[:, :, None]).to(out_ptr.dtype.element_ty)
+    if is_hip_cdna3() and not PER_TOKEN:
+        # On gfx942 floating negation can lose the sign of E2M1 code 8. Match
+        # unpacking the weight bytes, including -0 in both BF16 and FP16.
+        bits = out.to(tl.uint16, bitcast=True)
+        bits = tl.where((codes == 8) & (bits == 0), 0x8000, bits)
+        out = bits.to(tl.uint16).to(out_ptr.dtype.element_ty, bitcast=True)
+    tl.store(out_ptr + offsets, out, mask=mask)
 
 
 def _check_input(x: torch.Tensor, what: str) -> None:
