@@ -153,3 +153,6 @@ qat:
   activation_observer: null
   # Path to quantization config JSON for vLLM weight export
   quantization_config_path: null
+  # Reuse detached NVFP4 weight QDQ within one microbatch schedule (NVFP4 QAT only).
+  # Stores an extra copy of local quantized weights in BF16/FP16; disabled by default.
+  cache_weight_quantization: false

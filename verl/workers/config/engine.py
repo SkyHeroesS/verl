@@ -134,6 +134,8 @@ class QATEngineConfig(BaseConfig):
         ignore_patterns (list[str]): Module name patterns to exclude from quantization
         activation_observer (str): Observer strategy for activation global_scale (W4A4 only)
         quantization_config_path (Optional[str]): Path to quantization config JSON for vLLM
+        cache_weight_quantization (bool): Cache Megatron NVFP4 weight QDQ within each
+            microbatch schedule. Trades an extra local weight copy for fewer QDQ calls.
     """
 
     enable: bool = False
@@ -142,6 +144,12 @@ class QATEngineConfig(BaseConfig):
     ignore_patterns: list[str] = field(default_factory=lambda: ["lm_head", "embed_tokens", "re:.*mlp.gate$"])
     activation_observer: str = "static_minmax"
     quantization_config_path: Optional[str] = None
+    cache_weight_quantization: bool = False
+
+    def __post_init__(self):
+        """Restrict weight caching to the supported Megatron NVFP4 QAT backend."""
+        if self.cache_weight_quantization and (not self.enable or self.mode != "nvfp4"):
+            raise ValueError("cache_weight_quantization requires enabled Megatron QAT with mode='nvfp4'")
 
 
 @dataclass

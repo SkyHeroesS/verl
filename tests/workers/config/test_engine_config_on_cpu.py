@@ -14,7 +14,21 @@
 
 import pytest
 
-from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig
+from verl.workers.config.engine import FSDPEngineConfig, McoreEngineConfig, QATEngineConfig
+
+
+@pytest.mark.parametrize("mode", ["fp8", "mxfp8", "mxfp4", "w4a16"])
+def test_qat_weight_cache_rejects_unsupported_modes(mode):
+    with pytest.raises(ValueError, match="requires enabled Megatron QAT"):
+        QATEngineConfig(enable=True, mode=mode, cache_weight_quantization=True)
+
+
+def test_qat_weight_cache_is_opt_in_and_requires_enabled_nvfp4():
+    assert not QATEngineConfig().cache_weight_quantization
+    with pytest.raises(ValueError, match="requires enabled Megatron QAT"):
+        QATEngineConfig(mode="nvfp4", cache_weight_quantization=True)
+    config = QATEngineConfig(enable=True, mode="nvfp4", cache_weight_quantization=True)
+    assert config.cache_weight_quantization
 
 
 class TestMcoreEngineConfig:

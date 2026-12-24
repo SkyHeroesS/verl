@@ -1,6 +1,7 @@
 # NVFP4 QAT
 
-Last updated: 10/19/2026
+Last updated: 12/23/2026
+
 verl supports NVFP4 as **W4A4 routed experts** on Blackwell:
 
 - trainer: Megatron + ModelOpt QAT
@@ -20,6 +21,7 @@ actor_rollout_ref:
       qat:
         enable: true
         mode: nvfp4
+        cache_weight_quantization: false
   rollout:
     quantization:
       linear: null
@@ -34,6 +36,24 @@ neutral tensor divisor `1.0`; subsequent syncs use the running QAT value.
 ModelOpt fake quantization and compressed-tensors export share the same QDQ
 implementation. The exporter also aligns gate/up global scales, as required by
 vLLM's fused MoE loader.
+
+## Optional weight QDQ cache
+
+Set `cache_weight_quantization: true` to reuse each expert weight's
+quantize-dequantize (QDQ) result across microbatches and recomputation in one
+Megatron schedule. Each use preserves the straight-through gradient. Activation
+QDQ and its observer still run on every forward. The cache is released on exit,
+including on errors, before the optimizer updates weights.
+
+Budget two extra bytes per cached BF16 element, not packed FP4 storage.
+Compilation, CUDA graph capture, inference mode and temporary copies of
+non-contiguous weights bypass the cache.
+
+`qat_cache/*` is sampled before cleanup on the output ranks (last pipeline
+stage, TP and CP rank zero). Across data-parallel ranks, counts (`lookups`,
+`hits`, `fills`, `bypasses`) are averaged; retained `entries` and `bytes` use
+the maximum. SFT logs these scalars directly; PPO averages them across
+mini-batches. These are not whole-model totals.
 
 ## Validation
 
