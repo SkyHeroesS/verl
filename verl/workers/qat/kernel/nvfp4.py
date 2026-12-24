@@ -17,8 +17,9 @@
 :func:`quantize_nvfp4` follows the arithmetic of the CUDA NVFP4 quantization kernel the
 inference engines share (vLLM ``scaled_fp4_quant``, which vLLM's online NVFP4 methods use):
 16-element blocks, an E4M3 block scale ``global_scale * amax / 6`` and round-to-nearest-even
-E2M1 values. The kernel computes reciprocals with ``rcp.approx.ftz.f32``, so this Triton
-kernel does too; a GPU test checks it bitwise against vLLM.
+E2M1 values. On CUDA the kernel uses ``rcp.approx.ftz.f32`` and a GPU test checks
+it bitwise against vLLM. The experimental gfx942 path uses its native reciprocal
+with explicit flush-to-zero; cross-device bitwise parity is not assumed.
 
 :func:`fake_quantize_nvfp4` returns the dequantized values of the same weight quantization, and
 :func:`fake_quantize_nvfp4_per_token` those of FlashInfer's per-token activation quantization
@@ -33,6 +34,7 @@ import os
 import torch
 import triton
 import triton.language as tl
+from triton.language.target_info import is_hip_cdna3
 
 __all__ = ["fake_quantize_nvfp4", "fake_quantize_nvfp4_per_token", "nvfp4_global_scale", "quantize_nvfp4"]
 
@@ -58,7 +60,19 @@ def _fp4_quant_fast_math() -> bool:
 
 
 @triton.jit
+def _flush_subnormal_f32(x):
+    # Flush denormals to signed zero, preserving the sign bit, infinities and NaNs.
+    bits = x.to(tl.uint32, bitcast=True)
+    return tl.where((bits & 0x7F800000) == 0, bits & 0x80000000, bits).to(tl.float32, bitcast=True)
+
+
+@triton.jit
 def _rcp_approx(x):
+    if is_hip_cdna3():
+        result = tl.inline_asm_elementwise(
+            "v_rcp_f32 $0, $1", "=v,v", [_flush_subnormal_f32(x)], dtype=tl.float32, is_pure=True, pack=1
+        )
+        return _flush_subnormal_f32(result)
     return tl.inline_asm_elementwise("rcp.approx.ftz.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1)
 
 
