@@ -16,6 +16,7 @@
 """ModelOpt fake quantization and Megatron QAT workflow helpers."""
 
 import copy
+from contextlib import contextmanager
 
 import modelopt.torch.quantization as mtq
 import torch
@@ -28,6 +29,8 @@ from modelopt.torch.quantization.nn.modules.tensor_quantizer import (
     is_registered_quant_backend,
     register_quant_backend,
 )
+
+from verl.utils.distributed.device import get_torch_device
 
 _FP8_BLOCK_BACKEND = "verl_fp8_block"
 _MXFP8_BACKEND = "verl_mxfp8"
@@ -133,13 +136,92 @@ class _Nvfp4FakeQuant(torch.autograd.Function):
         return grad, None
 
 
-def _nvfp4_weight_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
+def _nvfp4_weight_qdq(inputs: torch.Tensor) -> torch.Tensor:
     # One global scale per expert matrix, as the export computes it; the fused linear_fc1
     # holds gate_proj and up_proj, which the export gives one shared scale.
     if inputs.ndim > 2:
         # TEGroupedLinear stores one expert matrix per leading entry.
         return torch.stack([_Nvfp4FakeQuant.apply(weight, False) for weight in inputs], dim=0)
     return _Nvfp4FakeQuant.apply(inputs, False)
+
+
+class _CachedWeightSTE(torch.autograd.Function):
+    """Give every use of a detached weight its own straight-through gradient."""
+
+    @staticmethod
+    def forward(ctx, weight, quantized):
+        return quantized
+
+    @staticmethod
+    def backward(ctx, grad):
+        return grad, None
+
+
+class _NVFP4WeightCache:
+    def __init__(self, chunks):
+        # Only inspect metadata here. DDP may not have gathered the weights yet.
+        self.storages = {p.untyped_storage() for chunk in chunks for p in chunk.parameters()}
+        self.entries = {}
+        self.hits = self.fills = self.bypasses = 0
+
+    @property
+    def nbytes(self):
+        return sum(value.nbytes for _, value in self.entries.values())
+
+    def quantize(self, weight):
+        # Captured graphs must include QDQ. Temporary contiguous copies created by
+        # ModelOpt are not reusable and would otherwise accumulate per microbatch.
+        if (
+            torch.compiler.is_compiling()
+            or torch.is_inference_mode_enabled()
+            or weight.is_inference()
+            or (weight.is_cuda and get_torch_device().is_current_stream_capturing())
+            or weight.untyped_storage() not in self.storages
+        ):
+            self.bypasses += 1
+            return _nvfp4_weight_qdq(weight)
+
+        # The storage set keeps addresses live. Distinguish views into flat DDP buffers.
+        key = (weight.data_ptr(), weight.shape, weight.stride(), weight.dtype, weight.device, weight.is_neg())
+        entry = self.entries.get(key)
+        if entry is None or entry[0] != weight._version:
+            with torch.no_grad():
+                value = _nvfp4_weight_qdq(weight).detach()
+            self.entries[key] = (weight._version, value)
+            self.fills += 1
+        else:
+            value = entry[1]
+            self.hits += 1
+        return _CachedWeightSTE.apply(weight, value)
+
+
+@contextmanager
+def cache_nvfp4_weights(chunks: list[nn.Module]):
+    """Reuse weight QDQ only while parameters are fixed, including checkpoint recomputation."""
+    cache = _NVFP4WeightCache(chunks)
+    owners = []
+    try:
+        for chunk in chunks:
+            for module in chunk.modules():
+                if not isinstance(module, TensorQuantizer) or module.backend != _NVFP4_WEIGHT_BACKEND:
+                    continue
+                # Don't replace an existing cache (including an outer scope).
+                if module._quantizer_cache is None:
+                    module._quantizer_cache = cache
+                    owners.append(module)
+        yield cache
+    finally:
+        for module in owners:
+            module._quantizer_cache = None
+        cache.entries.clear()
+        cache.storages.clear()
+
+
+def _nvfp4_weight_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:
+    cache = getattr(quantizer, "_quantizer_cache", None)
+    if isinstance(cache, _NVFP4WeightCache):
+        return cache.quantize(inputs)
+    return _nvfp4_weight_qdq(inputs)
 
 
 def _nvfp4_input_backend(inputs: torch.Tensor, quantizer) -> torch.Tensor:

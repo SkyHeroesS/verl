@@ -203,6 +203,14 @@ parallel size 1.
   `FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH`; set it the same way for the trainer and the rollout. The rollout
   quantizes the `down_proj` input inside the fused kernel, so that input matches only approximately.
 
+With Megatron DDP, set `actor_rollout_ref.actor.megatron.qat.cache_weight_quantization=true`
+to reuse expert weight QDQ across microbatches and recomputation within one training
+schedule (default: `false`). Each use retains its own straight-through gradient.
+The cache holds dequantized weights, not packed FP4: budget two additional bytes per
+cached BF16 or FP16 element. Weights must stay fixed during the schedule. Entries
+are released before the optimizer step. Forward-only passes, activations and export
+are unchanged.
+
 ### Engine notes
 
 - **vLLM**: quantized FP8/MXFP8/MXFP4 rollouts default to
