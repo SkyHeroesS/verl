@@ -211,6 +211,15 @@ cached BF16 or FP16 element. Weights must stay fixed during the schedule. Entrie
 are released before the optimizer step. Forward-only passes, activations and export
 are unchanged.
 
+With the cache enabled, `actor_rollout_ref.actor.megatron.qat.grouped_weight_scales=true`
+also computes the global scales of a TE grouped linear together on its first use.
+Each expert matrix still has its own FP32 scale and runs its own weight QDQ.
+This option defaults to `false` and targets ModelOpt 0.47.0 on ROCm gfx942.
+It requires contiguous, equally shaped BF16 or FP16 expert matrices. Unsupported
+layouts, other platforms, existing compiled loops and hooked quantizers keep
+the ordinary per-weight path. For one microbatch without recomputation, the
+cache alone cannot save repeated QDQ calls.
+
 ### Engine notes
 
 - **vLLM**: quantized FP8/MXFP8/MXFP4 rollouts default to

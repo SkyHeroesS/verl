@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -24,6 +25,9 @@ from verl.workers.config.engine import McoreEngineConfig, QATEngineConfig
 
 def test_cache_is_opt_in_and_nvfp4_only():
     assert not QATEngineConfig(enable=True, mode="nvfp4").cache_weight_quantization
+    assert not QATEngineConfig().grouped_weight_scales
+    with pytest.raises(ValueError, match="grouped_weight_scales"):
+        QATEngineConfig(enable=True, mode="nvfp4", grouped_weight_scales=True)
     for enable, mode in ((False, "nvfp4"), (True, "fp8"), (True, "mxfp4")):
         with pytest.raises(ValueError, match="cache_weight_quantization"):
             QATEngineConfig(enable=enable, mode=mode, cache_weight_quantization=True)
@@ -153,14 +157,105 @@ def test_bypass_and_existing_owner(qat, expert, monkeypatch):
     assert q._quantizer_cache is existing
 
 
+@pytest.fixture
+def grouped(qat, expert, monkeypatch):
+    from verl.workers.qat.kernel import nvfp4, nvfp4_scale
+
+    class Linear(torch.nn.Module):
+        num_gemms = 2
+
+    layer = Linear()
+    layer.params = torch.nn.ParameterList(
+        [torch.nn.Parameter(torch.full((16, 16), val, dtype=torch.bfloat16)) for val in (1.0, 4.0)]
+    )
+    layer.weight_quantizer = qat.GroupedQuantizer(*(copy.deepcopy(expert.weight_quantizer) for _ in layer.params))
+    assert not nvfp4_scale.supported(tuple(layer.params))
+    monkeypatch.setattr(qat, "_grouped_linear_type", lambda: Linear)
+    monkeypatch.setattr(nvfp4_scale, "supported", lambda weights: True)
+    monkeypatch.setattr(
+        nvfp4_scale, "grouped_global_scales", lambda ws: torch.cat([nvfp4.nvfp4_global_scale(w) for w in ws])
+    )
+    return layer
+
+
+def test_grouped_cold_fill_and_native_hits(qat, grouped, monkeypatch):
+    from verl.workers.qat.kernel import nvfp4
+
+    scales = []
+
+    def fake(x, scale):
+        scales.append(scale.item())
+        return x.clone()
+
+    monkeypatch.setattr(nvfp4, "fake_quantize_nvfp4", fake)
+    with qat.cache_nvfp4_weights([grouped]):
+        assert not hasattr(grouped, "_compiled_weight_quantizer_loop")
+    with pytest.raises(RuntimeError, match="interrupted"):
+        with qat.cache_nvfp4_weights([grouped], grouped_scales=True) as cache:
+            loop = grouped._compiled_weight_quantizer_loop
+            first = loop(*grouped.params)
+            with qat.cache_nvfp4_weights([grouped], grouped_scales=True):
+                assert grouped._compiled_weight_quantizer_loop is loop
+            second = loop(*grouped.params)
+            assert first[0].grad_fn is not second[0].grad_fn
+            (first[0].sum() + 2 * second[0].sum()).backward()
+            assert (grouped.params[0].grad == 3).all() and grouped.params[1].grad is None
+            assert all(not value.requires_grad for _, value in cache.entries.values())
+            assert (cache.grouped_fills, cache.fills, cache.hits) == (1, 2, 2)
+            with torch.no_grad():
+                grouped.params[1].mul_(2)
+            loop(*grouped.params)
+            assert scales == [2688.0, 672.0, 336.0]
+            assert (cache.grouped_fills, cache.fills, cache.hits) == (1, 3, 3)
+            raise RuntimeError("interrupted")
+    assert not hasattr(grouped, "_compiled_weight_quantizer_loop")
+    assert not cache.entries and not cache.storages
+    assert all(q._quantizer_cache is None for q in grouped.weight_quantizer)
+
+
+@pytest.mark.parametrize("case", ["disabled", "hook", "duplicate", "partial", "copy", "inference", "compiled", "owned"])
+def test_grouped_fallback(qat, grouped, case):
+    q = grouped.weight_quantizer[0]
+    weights = list(grouped.params)
+    calls = []
+    if case == "disabled":
+        q.disable()
+    elif case == "hook":
+        q.register_forward_hook(lambda *args: calls.append(True))
+    elif case == "duplicate":
+        weights[1] = weights[0]
+    elif case == "copy":
+        weights[1] = weights[1].clone()
+    elif case == "compiled":
+        grouped._compiled_weight_quantizer_loop = object()
+    elif case == "owned":
+        q._quantizer_cache = object()
+    original = getattr(grouped, "_compiled_weight_quantizer_loop", None)
+    owner = q._quantizer_cache
+    with qat.cache_nvfp4_weights([grouped], grouped_scales=True) as cache:
+        if case in ("owned", "compiled"):
+            assert getattr(grouped, "_compiled_weight_quantizer_loop", None) is original
+        else:
+            if case == "partial":
+                q(weights[0])
+            with torch.inference_mode() if case == "inference" else nullcontext():
+                out = grouped._compiled_weight_quantizer_loop(*weights)
+            assert all(torch.equal(x, y) for x, y in zip(out, weights, strict=True))
+            assert cache.grouped_fills == 0
+            assert calls == ([True] if case == "hook" else [])
+    assert getattr(grouped, "_compiled_weight_quantizer_loop", None) is original
+    assert q._quantizer_cache is owner
+
+
 @pytest.mark.parametrize("enabled,forward_only", [(False, False), (True, False), (True, True)])
-def test_megatron_schedule_boundary(monkeypatch, qat, expert, enabled, forward_only):
+def test_megatron_schedule_boundary(monkeypatch, qat, expert, grouped, enabled, forward_only):
     pytest.importorskip("megatron.core")
     from verl.workers.engine.megatron import transformer_impl as impl
 
     def schedule(**kwargs):
         assert kwargs["forward_only"] == forward_only
         assert (expert.weight_quantizer._quantizer_cache is not None) == (enabled and not forward_only)
+        assert hasattr(grouped, "_compiled_weight_quantizer_loop") == (enabled and not forward_only)
         raise RuntimeError("schedule interrupted")
 
     monkeypatch.setattr(impl, "get_forward_backward_func", lambda: schedule)
@@ -172,7 +267,7 @@ def test_megatron_schedule_boundary(monkeypatch, qat, expert, enabled, forward_o
     monkeypatch.setattr(impl.tu, "assign_non_tensor", lambda *args, **kwargs: None)
     monkeypatch.setattr(torch.distributed, "all_reduce", lambda *args, **kwargs: None)
     engine = SimpleNamespace(
-        module=[expert],
+        module=[expert, grouped],
         tf_config=None,
         model_config=None,
         forward_step=lambda: None,
@@ -183,8 +278,11 @@ def test_megatron_schedule_boundary(monkeypatch, qat, expert, enabled, forward_o
         get_data_parallel_group=lambda: None,
         get_data_parallel_size=lambda: 1,
         _qat_enabled=True,
-        _qat_config=QATEngineConfig(enable=True, mode="nvfp4", cache_weight_quantization=enabled),
+        _qat_config=QATEngineConfig(
+            enable=True, mode="nvfp4", cache_weight_quantization=enabled, grouped_weight_scales=enabled
+        ),
     )
     with pytest.raises(RuntimeError, match="schedule interrupted"):
         impl.MegatronEngine.forward_backward_batch(engine, {"loss_mask": torch.ones(1)}, None, forward_only)
     assert expert.weight_quantizer._quantizer_cache is None
+    assert not hasattr(grouped, "_compiled_weight_quantizer_loop")
